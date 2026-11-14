@@ -1,0 +1,120 @@
+# --- Reward Function Format for Isaac Lab (manager-based workflow) ---
+
+Your output is injected at MODULE LEVEL into a file that already has these
+imports. Do not write any imports yourself:
+
+    import torch
+    from isaaclab.envs import ManagerBasedRLEnv
+    from isaaclab.managers import RewardTermCfg as RewTerm
+    from isaaclab.managers import SceneEntityCfg
+    import isaaclab_tasks.manager_based.manipulation.cabinet.mdp as mdp
+
+Write one function per reward term, then a single module-level dictionary called
+`reward_dict`. A complete, correct example of the expected output format (it
+only rewards approaching the handle -- grasping it and pulling the drawer open
+are up to you):
+
+```python
+def gripper_to_handle(env: ManagerBasedRLEnv, ee_frame_cfg: SceneEntityCfg,
+                      handle_frame_cfg: SceneEntityCfg,
+                      temperature: float) -> torch.Tensor:
+    """Exponential kernel on the gripper-to-handle distance."""
+    ee_pos = env.scene[ee_frame_cfg.name].data.target_pos_w[..., 0, :]
+    handle_pos = env.scene[handle_frame_cfg.name].data.target_pos_w[..., 0, :]
+    distance = torch.norm(handle_pos - ee_pos, dim=-1)
+    return torch.exp(-distance / temperature)
+
+
+def action_rate_penalty(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Change in action between steps; apply with a NEGATIVE weight."""
+    return mdp.action_rate_l2(env)
+
+
+reward_dict = {
+    "gripper_to_handle": RewTerm(
+        func=gripper_to_handle,
+        weight=2.0,
+        params={
+            "ee_frame_cfg": SceneEntityCfg("ee_frame"),
+            "handle_frame_cfg": SceneEntityCfg("cabinet_frame"),
+            "temperature": 0.1,
+        },
+    ),
+    "action_rate": RewTerm(
+        func=action_rate_penalty,
+        weight=-0.01,
+        params={},
+    ),
+}
+```
+
+Note carefully, from that example:
+
+  - `reward_dict` is a module-level dictionary literal. It is NOT returned from
+    a factory function, and no function is named `reward_dict`.
+  - Every key is a unique, descriptive term name.
+  - Every RewTerm sets `func`, `weight` and `params`. Nothing else.
+  - Each function declares ONE NAMED PARAMETER PER KEY in its `params` dict.
+    Isaac Lab calls `func(env, **params)`, so a function that takes a single
+    `params` dict will fail.
+  - The first argument to SceneEntityCfg is the SCENE ENTITY name -- the asset as
+    registered in the scene (`"robot"`, `"cabinet"`, `"ee_frame"`,
+    `"cabinet_frame"`), not the robot model, task or config name. The keyword is
+    `name`, never `asset_name`.
+  - Tunable constants (temperatures, thresholds) are passed through `params`, so
+    they are visible and can be tuned between iterations.
+
+# Available data
+
+Scene entities: "robot" (the Franka), "cabinet" (an articulation), "ee_frame"
+(frame sensor on the gripper), "cabinet_frame" (frame sensor on the drawer
+handle), "plane", "light".
+
+The drawer: read its joint with
+`SceneEntityCfg("cabinet", joint_names=["drawer_top_joint"])` and
+
+    env.scene[asset_cfg.name].data.joint_pos[:, asset_cfg.joint_ids[0]]   # (num_envs,)
+    env.scene[asset_cfg.name].data.joint_vel[:, asset_cfg.joint_ids[0]]
+
+The position is the drawer's opening in metres, 0 when closed. The drawer is
+pulled back toward closed by a spring-like actuator, so it only stays open while
+the robot holds it. The cabinet's other joints are "drawer_bottom_joint",
+"door_left_joint" and "door_right_joint"; the task is the top drawer.
+
+The handle, via `handle = env.scene["cabinet_frame"].data`:
+
+    handle.target_pos_w[..., 0, :]    # (num_envs, 3) world position of the top
+                                      # drawer's handle
+    handle.target_quat_w[..., 0, :]   # (num_envs, 4) its orientation (w, x, y, z),
+                                      # rotated to match the gripper frame of a
+                                      # correct grasp
+
+The gripper, via `ee = env.scene["ee_frame"].data`, which tracks three frames:
+
+    ee.target_pos_w[..., 0, :]   # point between the fingertips (tool centre)
+    ee.target_pos_w[..., 1, :]   # left fingertip
+    ee.target_pos_w[..., 2, :]   # right fingertip
+    ee.target_quat_w[..., 0, :]  # tool-centre orientation (w, x, y, z)
+
+The handle is a horizontal bar: a secure grasp has the two fingertips on
+opposite sides of it, one above and one below.
+
+Gripper fingers: joints "panda_finger_joint1" and "panda_finger_joint2", 0.04 m
+fully open and 0.0 closed. Read them with
+`SceneEntityCfg("robot", joint_names=["panda_finger_joint.*"])` and
+`env.scene[asset_cfg.name].data.joint_pos[:, asset_cfg.joint_ids]`. The policy
+opens or closes them with a single binary action.
+
+Orientation: `mdp.matrix_from_quat(quat)` -> (..., 3, 3) rotation matrix whose
+columns are the frame's x, y and z axes in world coordinates.
+
+Other helpers from `mdp`:
+
+    mdp.action_rate_l2(env)                -> (num_envs,)
+    mdp.joint_vel_l2(env, asset_cfg)       -> (num_envs,)
+
+Robot state, via `robot = env.scene["robot"]`: robot.data.joint_pos,
+robot.data.joint_vel.
+
+Every function must return a tensor of shape (num_envs,) on the same device as
+the environment tensors.

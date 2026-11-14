@@ -54,7 +54,7 @@ def parse_training_log(log_path):
     return curve
 
 
-def run_training(cmd, log_file, timeout):
+def run_training(cmd, log_file, timeout, container, output_path):
     """Launch eval_headless.py as a subprocess."""
     try:
         with open(log_file, 'w') as f:
@@ -64,6 +64,11 @@ def run_training(cmd, log_file, timeout):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+        # proc is only the `docker exec` client; killing it leaves the training
+        # running in the container. Find it there by its unique --output path.
+        subprocess.run(["docker", "exec", container,
+                        "pkill", "-KILL", "-f", output_path],
+                       capture_output=True)
         return -1
 
 
@@ -168,7 +173,9 @@ def main():
             ]
 
             print(f"Launching training (timeout: {train_iters + 300}s)...")
-            returncode = run_training(cmd, log_file, timeout=train_iters + 300)
+            returncode = run_training(cmd, log_file, timeout=train_iters + 300,
+                                      container=docker['container'],
+                                      output_path=metrics_path_container)
 
             curve = parse_training_log(log_file)
 

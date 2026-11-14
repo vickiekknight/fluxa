@@ -6,10 +6,16 @@ This script trains a policy with PPO for N iterations, then evaluates it.
  
 Usage:
     docker exec fluxa-isaacsim /isaac-sim/python.sh eval_headless.py \
+        --task Isaac-Lift-Cube-Franka-v0 \
         --reward-file /path/to/reward_fn.py \
         --num-envs 16 \
         --train-iterations 300 \
         --output /path/to/metrics.json
+
+--task is an Isaac Lab gym id from TASK_METRICS below. The env config and the
+PPO config both come from that task's registry entry, so every task trains with
+Isaac Lab's own reference settings; only the iteration count and env count are
+overridden.
 """
 
 import os
@@ -19,9 +25,10 @@ import time
 import math
 import argparse
 import copy
+import inspect
 import statistics
 import traceback
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from dataclasses import MISSING
 
 # -- Asset path setup (must happen before any Isaac imports) ---
@@ -47,22 +54,35 @@ simulation_app = app_launcher.app
 
 # --- Import Isaac modules ---
 import torch
-import omni.usd
 import isaaclab.utils.assets as asset_utils
-from isaaclab.utils import configclass
-from isaaclab_assets import FRANKA_PANDA_CFG
-import isaaclab_tasks.manager_based.manipulation.reach.mdp as mdp
-from isaaclab_tasks.manager_based.manipulation.reach.reach_env_cfg import ReachEnvCfg
-from isaaclab.envs import ManagerBasedRLEnv
 
-from isaaclab.managers import EventTermCfg as EventTerm
-from isaaclab.managers import SceneEntityCfg
-
-# Force-overwrite asset paths
+# Force-overwrite asset paths BEFORE importing assets or tasks. Task configs
+# bake `f"{ISAAC_NUCLEUS_DIR}/..."` into their USD paths when their module is
+# imported, so a patch applied afterwards never reaches them. pin_asset_paths
+# below re-pins the scene after construction for anything imported earlier.
 asset_utils.NUCLEUS_ASSET_ROOT_DIR = S3_ROOT_50
 asset_utils.NVIDIA_NUCLEUS_DIR     = S3_ROOT_50 + "/NVIDIA"
 asset_utils.ISAAC_NUCLEUS_DIR      = ISAAC_DIR
 asset_utils.ISAACLAB_NUCLEUS_DIR   = LAB_DIR
+
+from isaaclab_assets import FRANKA_PANDA_CFG
+from isaaclab.envs import ManagerBasedRLEnv
+from isaaclab.scene import InteractiveScene
+
+# InteractiveScene defines __getitem__ but not __contains__, so a generated
+# reward's `if "ee_frame" in env.scene:` makes Python probe scene[0], scene[1],
+# ... and the run dies at its first step with "Scene entity with key '0'".
+# Gemini writes this test regularly (every lift candidate that used it failed),
+# so give it the meaning the code obviously intends.
+if "__contains__" not in vars(InteractiveScene):
+    InteractiveScene.__contains__ = lambda self, key: key in self.keys()
+
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import SceneEntityCfg
+
+import isaaclab_tasks  # noqa: F401  -- registers the Isaac-* gym ids
+from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry
+
 FRANKA_PANDA_CFG.spawn.usd_path = LAB_DIR + "/Robots/FrankaEmika/panda_instanceable.usd"
 
 # Optimize CUDA performance
@@ -163,15 +183,99 @@ def resolve_reward_dict(reward_globals, env_cfg, ee_body_name=EE_BODY_NAME):
 
 def make_position_error_fn(env, ee_body_name=EE_BODY_NAME, command_name="ee_pose"):
     """Return a zero-arg closure giving per-env EE position error, in meters."""
+    import isaaclab_tasks.manager_based.manipulation.reach.mdp as reach_mdp
+
     asset_cfg = SceneEntityCfg("robot", body_names=[ee_body_name])
     asset_cfg.resolve(env.scene)
 
     def position_error():
-        return mdp.position_command_error(
+        return reach_mdp.position_command_error(
             env, command_name=command_name, asset_cfg=asset_cfg
         )
 
     return position_error
+
+
+def make_object_goal_distance_fn(env, command_name="object_pose"):
+    """Per-env distance from the lifted object to its commanded goal, in meters.
+
+    Same computation as Isaac Lab's lift object_reached_goal termination: the
+    goal is commanded in the robot base frame, so it is moved to world frame
+    before comparing against the object's world position.
+    """
+    from isaaclab.utils.math import combine_frame_transforms
+
+    robot = env.scene["robot"]
+    obj = env.scene["object"]
+
+    def object_goal_distance():
+        des_pos_b = env.command_manager.get_command(command_name)[:, :3]
+        des_pos_w, _ = combine_frame_transforms(
+            robot.data.root_pos_w, robot.data.root_quat_w, des_pos_b)
+        return torch.norm(des_pos_w - obj.data.root_pos_w[:, :3], dim=1)
+
+    return object_goal_distance
+
+
+def make_drawer_opening_fn(env, joint_name="drawer_top_joint"):
+    """Per-env opening of the cabinet's top drawer, in meters (0 = closed)."""
+    cabinet = env.scene["cabinet"]
+    joint_ids, _ = cabinet.find_joints(joint_name)
+    joint_id = joint_ids[0]
+
+    def drawer_opening():
+        return cabinet.data.joint_pos[:, joint_id]
+
+    return drawer_opening
+
+
+# The ground-truth task metric per task. Selection ranks candidates on the
+# success rate derived from it, so it is defined here from simulator state and
+# never from anything a generated reward can touch.
+#   name            : key the per-iteration curve is written under, and the
+#                     label the LLM sees in its reward reflection
+#   success_below   : success is metric < threshold (an error) or > threshold
+#   threshold       : default when --success-threshold is not given
+TaskMetric = namedtuple("TaskMetric", "name factory success_below threshold")
+
+TASK_METRICS = {
+    "Isaac-Reach-Franka-v0":
+        TaskMetric("position_error", make_position_error_fn, True, 0.05),
+    "Isaac-Reach-Franka-OSC-v0":
+        TaskMetric("position_error", make_position_error_fn, True, 0.05),
+    # 5cm to match reach. Isaac Lab's own object_reached_goal uses 2cm, which at
+    # a Eureka candidate's short training budget leaves every candidate at ~0
+    # and the figure flat.
+    "Isaac-Lift-Cube-Franka-v0":
+        TaskMetric("object_goal_distance", make_object_goal_distance_fn, True, 0.05),
+    # 0.3m is the "open_hard" stage of Isaac Lab's multi_stage_open_drawer.
+    "Isaac-Open-Drawer-Franka-v0":
+        TaskMetric("drawer_opening", make_drawer_opening_fn, False, 0.3),
+}
+
+
+def pin_asset_paths(scene_cfg):
+    """Point every spawned USD in the scene at the pinned 5.0 asset root.
+
+    Generalises the per-asset overrides this script used to hardcode for the
+    reach scene (robot, ground, table) to whatever a task spawns -- the lift
+    cube, the cabinet. Everything from "/Isaac/" on is kept, so a path built
+    from a stale root is rewritten and a correct one is left as it was.
+    """
+    for entity in vars(scene_cfg).values():
+        spawn = getattr(entity, "spawn", None)
+        usd_path = getattr(spawn, "usd_path", None)
+        if isinstance(usd_path, str) and "/Isaac/" in usd_path:
+            spawn.usd_path = S3_ROOT_50 + usd_path[usd_path.rfind("/Isaac/"):]
+
+
+def disable_debug_vis(env_cfg):
+    """Turn off command and sensor markers; nothing renders them headless."""
+    terms = list(getattr(getattr(env_cfg, "commands", None), "__dict__", {}).values())
+    terms += list(vars(env_cfg.scene).values())
+    for term in terms:
+        if hasattr(term, "debug_vis"):
+            term.debug_vis = False
 
 
 def disable_reward_curriculum(env_cfg):
@@ -183,7 +287,8 @@ def disable_reward_curriculum(env_cfg):
     exists raises at env creation ("Reward term 'joint_vel' not found"), and a
     name that happens to collide gets its weight silently overwritten partway
     through training. Either way the candidate is not evaluated as the LLM wrote
-    it, so these terms are dropped whenever a generated reward is installed.
+    it, so these terms are dropped -- and dropped for the hand-written reward
+    as well, so the human baseline trains under the same rules as candidates.
     Setting a term to None is how Isaac Lab's ManagerBase skips it.
     """
     curriculum = getattr(env_cfg, "curriculum", None)
@@ -214,29 +319,27 @@ def needs_body_names(value):
     return isinstance(value, type(MISSING))
 
 
-def make_ground_truth_reward_fn(env, ee_body_name=EE_BODY_NAME):
-    """Isaac Lab's hand-written reach reward, evaluated on the live env.
+def make_ground_truth_reward_fn(env, rewards_cfg, ee_body_name=EE_BODY_NAME):
+    """Isaac Lab's hand-written reward for the task, evaluated on the live env.
 
     The paper's headline evaluation metric is the correlation between the
     generated reward and the human-engineered one -- it is how Eureka argues its
     rewards align with (or beat) expert rewards. Reconstructing the baseline from
-    Isaac Lab's own RewardsCfg, rather than hardcoding the five terms, means it
-    tracks whatever Isaac Lab ships.
+    the task's own RewardsCfg, rather than hardcoding its terms, means it tracks
+    whatever Isaac Lab ships for whichever task is running. `rewards_cfg` is a
+    copy of the task config's rewards taken before a generated reward replaced
+    them.
 
     Returns a zero-arg closure giving per-env ground-truth reward, or None if the
     baseline cannot be built (in which case correlation is simply not reported).
     """
-    try:
-        from isaaclab_tasks.manager_based.manipulation.reach.reach_env_cfg import (
-            RewardsCfg,
-        )
-    except Exception as exc:
-        print(f"  (ground-truth reward unavailable: {exc})")
-        return None
-
     terms = []
-    for name, term_cfg in vars(RewardsCfg()).items():
+    for name, term_cfg in vars(rewards_cfg).items():
         if term_cfg is None or not hasattr(term_cfg, "func"):
+            continue
+        if inspect.isclass(term_cfg.func):
+            # ManagerTermBase terms need the manager to instantiate them.
+            print(f"  (ground-truth term {name!r} skipped: class-based term)")
             continue
 
         params, usable = {}, True
@@ -334,17 +437,21 @@ def mean_episode_infos(ep_infos):
     return means
 
 
-def evaluate_policy(env_wrapped, policy, position_error_fn, eval_steps, success_threshold):
+def evaluate_policy(env_wrapped, policy, metric_fn, eval_steps, success_threshold,
+                    metric_name="position_error", success_below=True):
     """Deterministic rollout measuring the ground-truth task metric.
 
-    success_rate is the fraction of (step, env) samples whose end-effector is
-    within `success_threshold` of the current target. It is computed from
-    simulator state and never from the generated reward, so a candidate cannot
-    inflate its own score by reshaping its reward -- this is the analogue of
-    Eureka's consecutive_successes, and it is what candidate selection ranks on.
+    success_rate is the fraction of (step, env) samples in the success state --
+    for reach, end-effector within `success_threshold` of the current target.
+    It is computed from simulator state and never from the generated reward, so
+    a candidate cannot inflate its own score by reshaping its reward -- this is
+    the analogue of Eureka's consecutive_successes, and it is what candidate
+    selection ranks on. Being per step, it rewards reaching success early and
+    holding it; episode_success_rate is the coarser "reached it at all" view.
     """
-    step_mean_error = []
+    step_mean_value = []
     step_success = []
+    ever_succeeded = None
 
     # The whole rollout -- reset, policy, step -- runs inside inference_mode.
     # RSL-RL collects its training rollouts that way, which permanently marks
@@ -359,16 +466,21 @@ def evaluate_policy(env_wrapped, policy, position_error_fn, eval_steps, success_
             actions = policy(obs)
             obs, _, _, _ = env_wrapped.step(actions)
 
-            err = position_error_fn()
-            step_mean_error.append(err.mean().item())
-            step_success.append((err < success_threshold).float().mean().item())
+            value = metric_fn()
+            success = value < success_threshold if success_below else value > success_threshold
+            step_mean_value.append(value.mean().item())
+            step_success.append(success.float().mean().item())
+            ever_succeeded = success if ever_succeeded is None else ever_succeeded | success
 
-    n = max(len(step_mean_error), 1)
+    n = max(len(step_mean_value), 1)
     return {
         "success_rate": float(sum(step_success) / n),
-        "mean_position_error": float(sum(step_mean_error) / n),
-        "final_position_error": float(step_mean_error[-1]) if step_mean_error else None,
-        "min_position_error": float(min(step_mean_error)) if step_mean_error else None,
+        "episode_success_rate": (float(ever_succeeded.float().mean().item())
+                                 if ever_succeeded is not None else 0.0),
+        f"mean_{metric_name}": float(sum(step_mean_value) / n),
+        f"final_{metric_name}": float(step_mean_value[-1]) if step_mean_value else None,
+        f"min_{metric_name}": float(min(step_mean_value)) if step_mean_value else None,
+        f"max_{metric_name}": float(max(step_mean_value)) if step_mean_value else None,
         "eval_steps": eval_steps,
         "success_threshold": success_threshold,
     }
@@ -376,15 +488,11 @@ def evaluate_policy(env_wrapped, policy, position_error_fn, eval_steps, success_
 
 def run_evaluation(args):
     """Train a policy on the candidate reward, then score it and write metrics."""
+    task_metric = TASK_METRICS[args.task]
     
     # RSL-RL imports (must happen after Kit is fully initialized)
     from rsl_rl.runners import OnPolicyRunner
-    from isaaclab_rl.rsl_rl import (
-        RslRlOnPolicyRunnerCfg,
-        RslRlPpoActorCriticCfg,
-        RslRlPpoAlgorithmCfg,
-        RslRlVecEnvWrapper,
-    )
+    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 
     class MetricsRecorder(OnPolicyRunner):
         """OnPolicyRunner that keeps the per-iteration training statistics.
@@ -405,7 +513,7 @@ def run_evaluation(args):
                 "iterations": [],
                 "mean_reward": [],
                 "mean_episode_length": [],
-                "position_error": [],
+                "task_metric": [],
                 # Paired per-iteration samples of the two reward signals, for the
                 # correlation the paper reports. Sampled as instantaneous means so
                 # both are measured the same way; mean_reward above is an episode
@@ -446,7 +554,7 @@ def run_evaluation(args):
                     # Read-only, but kept in inference_mode for consistency with
                     # the rollout the buffers were produced under.
                     with torch.inference_mode():
-                        self.recorded["position_error"].append(
+                        self.recorded["task_metric"].append(
                             float(self.task_metric_fn().mean().item())
                         )
                 except Exception as exc:
@@ -463,46 +571,6 @@ def run_evaluation(args):
                 except Exception as exc:
                     print(f"  (ground-truth reward snapshot failed: {exc})")
 
-    # --- PPO Training Config ---
-    @configclass
-    class EurekaEvalPPORunnerCfg(RslRlOnPolicyRunnerCfg):
-        """Short PPO training config for Eureka reward evaluation.
-    
-        Not meant for full convergence — just enough iterations to
-        differentiate good reward functions from bad ones.
-        """
-        seed: int = 42  # overridden from args below; see env_cfg.seed
-        device: str = "cuda:0"
-        num_steps_per_env: int = 24       # steps collected per env per PPO update
-        max_iterations: int = 1000         # overridden by --train-iterations CLI arg
-        empirical_normalization: bool = False
-        save_interval: int = 9999         # effectively never save
-        experiment_name: str = "eureka_eval"
-        run_name: str = ""
-        logger: str = "tensorboard"
-    
-        policy: RslRlPpoActorCriticCfg = RslRlPpoActorCriticCfg(
-            init_noise_std=1.0,
-            actor_hidden_dims=[64, 64],
-            critic_hidden_dims=[64, 64],
-            activation="elu",
-        )
-    
-        algorithm: RslRlPpoAlgorithmCfg = RslRlPpoAlgorithmCfg(
-            value_loss_coef=1.0,
-            use_clipped_value_loss=True,
-            clip_param=0.2,
-            entropy_coef=0.001,
-            num_learning_epochs=8,
-            num_mini_batches=4,
-            learning_rate=1.0e-3,
-            schedule="adaptive",
-            gamma=0.99,
-            lam=0.95,
-            desired_kl=0.01,
-            max_grad_norm=1.0,
-        )
-    
     # --- Load reward function if provided ---
     # Only exec'd here; the terms are resolved after env_cfg exists, because the
     # template's entry point takes env_cfg as an argument.
@@ -525,28 +593,10 @@ def run_evaluation(args):
             return
 
     # --- Build environment config ---
-    @configclass
-    class EvalFrankaReachEnvCfg(ReachEnvCfg):
-        def __post_init__(self):
-            super().__post_init__()
-            self.scene.robot = FRANKA_PANDA_CFG.replace(
-                prim_path="/World/envs/env_.*/Robot"
-            )
-            self.rewards.end_effector_position_tracking.params["asset_cfg"].body_names = [EE_BODY_NAME]
-            self.rewards.end_effector_position_tracking_fine_grained.params["asset_cfg"].body_names = [EE_BODY_NAME]
-            self.rewards.end_effector_orientation_tracking.params["asset_cfg"].body_names = [EE_BODY_NAME]
-            self.actions.arm_action = mdp.JointPositionActionCfg(
-                asset_name="robot",
-                joint_names=["panda_joint.*"],
-                scale=0.5,
-                use_default_offset=True,
-            )
-            self.commands.ee_pose.body_name = EE_BODY_NAME
-            self.commands.ee_pose.ranges.pitch = (math.pi, math.pi)
-            self.scene.num_envs = args.num_envs
-            self.scene.env_spacing = 2.0
-
-    env_cfg = EvalFrankaReachEnvCfg()
+    # Straight from the task's registry entry: for reach this is the same
+    # FrankaReachEnvCfg the hand-written EvalFrankaReachEnvCfg used to rebuild.
+    env_cfg = load_cfg_from_registry(args.task, "env_cfg_entry_point")
+    env_cfg.scene.num_envs = args.num_envs
 
     # Seed the ENVIRONMENT, not just the runner. Isaac Lab applies cfg.seed at
     # env init via configure_seed(), which covers torch, numpy, random and the
@@ -557,13 +607,12 @@ def run_evaluation(args):
     # unseeded: "Environment seed : None" in the logs.
     env_cfg.seed = args.seed
 
-    env_cfg.commands.ee_pose.debug_vis = False
-    env_cfg.scene.ground.spawn.usd_path = ISAAC_DIR + "/Environments/Grid/default_environment.usd"
+    disable_debug_vis(env_cfg)
+    pin_asset_paths(env_cfg.scene)
 
-    if hasattr(env_cfg.scene, "table"):
-        env_cfg.scene.table.spawn.usd_path = (
-            ISAAC_DIR + "/Props/Mounts/SeattleLabTable/table_instanceable.usd"
-        )
+    # The task's hand-written reward, kept before a generated one replaces it:
+    # it is the baseline the reward correlation is measured against.
+    default_rewards = copy.deepcopy(env_cfg.rewards)
 
     # Patch rewards with the generated terms, now that env_cfg exists.
     if reward_globals is not None:
@@ -605,9 +654,15 @@ def run_evaluation(args):
         env_cfg.rewards = reward_dict
         print(f"Loaded {len(reward_dict)} reward terms from {args.reward_file}: "
               f"{sorted(reward_dict)}")
-        dropped = disable_reward_curriculum(env_cfg)
-        if dropped:
-            print(f"  Disabled default reward curriculum terms: {dropped}")
+
+    # Dropped for the human reward too, not only for generated ones: the human
+    # baseline is the reference line candidates are compared against, so both
+    # must train under the same rules. With the curriculum kept, lift's
+    # action_rate/joint_vel weights jumped 1000x at iteration 416, before the
+    # policy had learned to lift, and the human baseline collapsed to 0.0.
+    dropped = disable_reward_curriculum(env_cfg)
+    if dropped:
+        print(f"  Disabled default reward curriculum terms: {dropped}")
 
     # --- Apply domain randomization if provided ---
     if args.dr_config and os.path.exists(args.dr_config):
@@ -638,8 +693,11 @@ def run_evaluation(args):
     env_wrapped = RslRlVecEnvWrapper(env)
     
 
-    # Configure PPO runner
-    agent_cfg = EurekaEvalPPORunnerCfg()
+    # Configure PPO runner from the task's own reference config (network sizes,
+    # learning rate, rollout length differ per task -- the drawer task collects
+    # 96 steps per update where reach collects 24). Only the budget is ours:
+    # short enough to differentiate rewards, not meant for full convergence.
+    agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
     agent_cfg.max_iterations = args.train_iterations
     agent_cfg.seed = args.seed
  
@@ -650,10 +708,12 @@ def run_evaluation(args):
     # Convert configclass to dict for OnPolicyRunner
     runner_dict = {
         "seed": agent_cfg.seed,
-        "device": agent_cfg.device,
+        "device": "cuda:0",
         "num_steps_per_env": agent_cfg.num_steps_per_env,
         "max_iterations": agent_cfg.max_iterations,
-        "empirical_normalization": agent_cfg.empirical_normalization,
+        # Deprecated upstream (None) in favour of per-network normalization
+        # flags, which every Franka task config leaves off.
+        "empirical_normalization": bool(getattr(agent_cfg, "empirical_normalization", False)),
         "obs_groups": {},
         "policy": {
             "class_name": agent_cfg.policy.class_name,
@@ -677,24 +737,24 @@ def run_evaluation(args):
             "desired_kl": agent_cfg.algorithm.desired_kl,
             "max_grad_norm": agent_cfg.algorithm.max_grad_norm,
         },
-        "save_interval": agent_cfg.save_interval,
-        "experiment_name": agent_cfg.experiment_name,
-        "run_name": agent_cfg.run_name,
-        "logger": agent_cfg.logger,
+        "save_interval": 9999,  # effectively never save
+        "experiment_name": "eureka_eval",
+        "run_name": "",
+        "logger": "tensorboard",
     }
  
     # --- Train ---
-    print(f"Starting PPO training: {args.train_iterations} iterations, "
+    print(f"Starting PPO training on {args.task}: {args.train_iterations} iterations, "
           f"{args.num_envs} envs, {agent_cfg.num_steps_per_env} steps/env/update")
  
     train_start = time.time()
  
-    position_error_fn = make_position_error_fn(env, ee_body_name=EE_BODY_NAME)
-    gt_reward_fn = make_ground_truth_reward_fn(env, ee_body_name=EE_BODY_NAME)
+    task_metric_fn = task_metric.factory(env)
+    gt_reward_fn = make_ground_truth_reward_fn(env, default_rewards, ee_body_name=EE_BODY_NAME)
 
     runner = MetricsRecorder(
         env_wrapped, runner_dict, log_dir=log_dir, device="cuda:0",
-        task_metric_fn=position_error_fn,
+        task_metric_fn=task_metric_fn,
         gt_reward_fn=gt_reward_fn,
         raw_env=env,
     )
@@ -709,17 +769,24 @@ def run_evaluation(args):
         print(f"Policy saved to {args.save_policy}")
  
     # --- Ground-truth evaluation of the trained policy ---
-    print(f"Evaluating trained policy: {args.eval_steps} steps, "
-          f"success threshold {args.success_threshold}m")
+    # One full episode by default: 360 steps for reach, 250 lift, 480 drawer.
+    eval_steps = args.eval_steps or int(env.max_episode_length)
+    success_threshold = (args.success_threshold if args.success_threshold is not None
+                         else task_metric.threshold)
+    print(f"Evaluating trained policy: {eval_steps} steps, success when "
+          f"{task_metric.name} {'<' if task_metric.success_below else '>'} {success_threshold}")
     eval_metrics = evaluate_policy(
         env_wrapped,
         runner.get_inference_policy(device="cuda:0"),
-        position_error_fn,
-        args.eval_steps,
-        args.success_threshold,
+        task_metric_fn,
+        eval_steps,
+        success_threshold,
+        metric_name=task_metric.name,
+        success_below=task_metric.success_below,
     )
     print(f"  success_rate={eval_metrics['success_rate']:.4f}  "
-          f"mean_position_error={eval_metrics['mean_position_error']:.4f}m")
+          f"episode_success_rate={eval_metrics['episode_success_rate']:.4f}  "
+          f"mean_{task_metric.name}={eval_metrics[f'mean_{task_metric.name}']:.4f}")
 
     # --- Clean up ---
     env.close()
@@ -734,12 +801,13 @@ def run_evaluation(args):
         # --- the contract 1_eureka.py consumes ---
         # mean_reward   : selection + logging       (1_eureka.py:289, 401)
         # success_rate  : candidate selection       (1_eureka.py:393)
-        # reward_components / position_error
-        #               : build_reward_reflection   (1_eureka.py:108, 127)
+        # reward_components / <task_metric_name>
+        #               : build_reward_reflection
         "mean_reward": recorded["mean_reward"][-1] if recorded["mean_reward"] else 0.0,
         "success_rate": eval_metrics["success_rate"],
         "reward_components": dict(recorded["reward_components"]),
-        "position_error": recorded["position_error"],
+        task_metric.name: recorded["task_metric"],
+        "task_metric_name": task_metric.name,
 
         # --- the paper's headline evaluation metric ---
         # How well the generated reward agrees with Isaac Lab's hand-written one.
@@ -764,6 +832,7 @@ def run_evaluation(args):
         "train_duration_seconds": train_duration,
         "seed": args.seed,
         "num_envs": args.num_envs,
+        "task": args.task,
         "status": "success",
     }
     write_metrics(args.output, metrics)
@@ -819,17 +888,23 @@ if __name__ == "__main__":
                         help="Path to save trained policy checkpoint")
     parser.add_argument("--dr-config", type=str, default=None,
                         help="Path to DR config .py file (applies randomization at reset time)")
-    parser.add_argument("--eval-steps", type=int, default=360,
+    parser.add_argument("--task", type=str, default="Isaac-Reach-Franka-v0",
+                        choices=sorted(TASK_METRICS),
+                        help="Isaac Lab gym id (default: Isaac-Reach-Franka-v0)")
+    parser.add_argument("--eval-steps", type=int, default=None,
                         help="Inference steps for the post-training evaluation "
-                             "(default: 360 = one 12s reach episode at 30Hz)")
+                             "(default: one episode of the task, e.g. 360 = one "
+                             "12s reach episode at 30Hz)")
     parser.add_argument("--seed", type=int, default=42,
                         help="Seed for the environment and policy (default: 42). "
                              "Applied via env_cfg.seed, which Isaac Lab uses to "
                              "seed torch/numpy/random at env init.")
-    parser.add_argument("--success-threshold", type=float, default=0.05,
-                        help="EE position error counted as a success, in meters "
-                             "(default: 0.05). Should come from "
-                             "workspace-exploration's success_threshold probe.")
+    parser.add_argument("--success-threshold", type=float, default=None,
+                        help="Task-metric value counted as a success (default: "
+                             "the task's TASK_METRICS entry, e.g. 0.05m of EE "
+                             "position error for reach). For reach it should "
+                             "come from workspace-exploration's "
+                             "success_threshold probe."),
     args = parser.parse_args()
 
     try:
@@ -855,6 +930,14 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(1)
+    else:
+        # Hard exit on success too. close() also hangs now and then after a
+        # clean run -- lift run1/iter0_k7 wrote its metrics, then sat in close()
+        # until the host's 2300s timeout. Metrics and any policy checkpoint are
+        # already on disk, so skipping Kit's teardown loses nothing.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
     finally:
         # Exit cleanly
         simulation_app.close()

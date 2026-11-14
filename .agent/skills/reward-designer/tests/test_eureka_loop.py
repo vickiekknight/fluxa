@@ -71,7 +71,11 @@ def build_sandbox(name):
     # the tests then ran at the full K.
     cfg_path = designer / "cfg/reach.yaml"
     cfg = cfg_path.read_text()
-    for key, value in (("iterations", 2), ("num_samples", 2), ("num_runs", 1)):
+    # llm_max_concurrency 1: FakeModels hands out candidate ids in call order,
+    # which only matches k when the calls are sequential. Scenario K covers the
+    # parallel path on its own.
+    for key, value in (("iterations", 2), ("num_samples", 2), ("num_runs", 1),
+                       ("llm_max_concurrency", 1)):
         cfg, n = re.subn(rf"^(\s+){key}: \d+.*$", rf"\g<1>{key}: {value}",
                          cfg, count=1, flags=re.MULTILINE)
         assert n == 1, f"sandbox override for {key!r} matched nothing"
@@ -88,6 +92,7 @@ def stub_external_modules():
     # provides this fine inside the container; only the stub was missing it.
     genai_types = types.ModuleType("google.genai.types")
     genai_types.GenerateContentConfig = lambda **kw: dict(kw)
+    genai_types.HttpOptions = lambda **kw: dict(kw)
     genai_mod.types = genai_types
 
     google_mod = types.ModuleType("google")
@@ -696,6 +701,55 @@ def scenario_llm_retry():
           error and "2 attempts failed" in error, str(error))
 
 
+# --------------------------------------------------------------- scenario K
+def scenario_parallel_sampling():
+    """K samples are requested concurrently and keep their index k."""
+    print("\n--- Scenario K: parallel sampling ---------------------------------")
+    import threading
+    designer = build_sandbox("parallel")
+    mod = load_module(designer)
+    manager = mod.EurekaManager("cfg/reach.yaml")
+    manager.system_prompt = "sys"
+    manager.cfg["eureka"]["llm_max_concurrency"] = 4
+
+    class DeniedError(Exception):
+        code = 403  # not retryable, so the failure lands in exactly one slot
+
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0, "n": 0}
+    four_in = threading.Barrier(4, timeout=5)
+
+    class SlowModels:
+        def generate_content(self, model=None, contents=None, config=None):
+            with lock:
+                n = state["n"]
+                state["n"] += 1
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            # The first four calls only return once all four are in flight, so
+            # sequential sampling fails here instead of passing by luck.
+            if n < 4:
+                four_in.wait()
+            with lock:
+                state["active"] -= 1
+            if n == 5:
+                raise DeniedError("403 denied")
+            return types.SimpleNamespace(text=f"sample {n}")
+
+    manager.client = types.SimpleNamespace(models=SlowModels())
+    texts, errors = manager._sample_candidates("prompt", 6)
+
+    check("all K samples are requested", state["n"] == 6, str(state["n"]))
+    check("requests overlap up to llm_max_concurrency",
+          state["peak"] == 4, f"peak={state['peak']}")
+    check("one text and one error slot per candidate",
+          len(texts) == 6 and len(errors) == 6, f"{len(texts)}/{len(errors)}")
+    check("a failed sample leaves None in its slot, not a shifted list",
+          texts.count(None) == 1 and sum(e is not None for e in errors) == 1
+          and texts.index(None) == next(i for i, e in enumerate(errors) if e),
+          f"texts={texts} errors={errors}")
+
+
 # --------------------------------------------------------------- scenario F
 def scenario_reflection():
     """Reward-reflection diagnostics, calibrated on a real failing run."""
@@ -1061,6 +1115,7 @@ def main():
         ("C/injection", scenario_injection),
         ("D/prompts", scenario_prompts),
         ("E/llm-retry", scenario_llm_retry),
+        ("K/parallel-sampling", scenario_parallel_sampling),
         ("F/reflection", scenario_reflection),
         ("J/faithful-reflection", scenario_faithful_reflection),
         ("G/config-drift", scenario_config_drift),

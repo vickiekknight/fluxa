@@ -10,12 +10,13 @@ import ast
 import os
 import sys
 import json
-import yaml
 import re
 import shutil
 import textwrap
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from google import genai
@@ -28,11 +29,19 @@ _SKILLS_DIR = os.path.dirname(
 sys.path.insert(0, _SKILLS_DIR)
 from common.env import load_env_file
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from task_config import load_config
+
 
 # A candidate that never ran gets this score, so it can never win selection and
 # is distinguishable from one that ran and legitimately scored 0.0. Matches the
 # original's DUMMY_FAILURE.
 DUMMY_FAILURE = -10000.0
+
+# The mdp module reward_template.py imports. A task config's reward_mdp_module
+# replaces it, so generated rewards see that task's helpers as `mdp.*`.
+DEFAULT_MDP_MODULE = "isaaclab_tasks.manager_based.manipulation.reach.mdp"
+DEFAULT_ISAAC_TASK = "Isaac-Reach-Franka-v0"
 
 
 def candidate_executed(result):
@@ -48,9 +57,8 @@ def candidate_executed(result):
 
 
 class EurekaManager:
-    def __init__(self, config_path):
-        with open(config_path, 'r') as f:
-            self.cfg = yaml.safe_load(f)
+    def __init__(self, config_path, output_dir=None):
+        self.cfg = load_config(config_path)
 
         # Gemini client. The key lives in the repo-root .env (see README);
         # nothing host-side loaded that file before, so a fresh shell left this
@@ -63,7 +71,11 @@ class EurekaManager:
                 "provided one. Add it to the repo-root .env (see README) "
                 "or export it before running."
             )
-        self.client = genai.Client(api_key=api_key)
+        # The client has no timeout of its own, so a request that never gets an
+        # answer blocks forever. Timing out hands it to _generate_candidate's retries.
+        timeout_s = self.cfg['eureka'].get('llm_timeout_s', 300)
+        self.client = genai.Client(
+            api_key=api_key, http_options=types.HttpOptions(timeout=int(timeout_s * 1000)))
         self.model_name = self.cfg['eureka'].get('model', 'gemini-2.5-flash-lite')
         self.run_index = 0
         self.seed = self.cfg['eureka'].get('seed', 42)
@@ -80,9 +92,30 @@ class EurekaManager:
             config=self.cfg,
         )
 
-        # Paths
-        self.candidates_dir = self.designer_root / "outputs" / "candidates"
+        # Paths. Everything one invocation writes lives under output_dir, so
+        # two tasks (or two sweeps) never overwrite each other. Without an
+        # explicit output_dir -- CLI or config -- the reward/policy/metrics
+        # paths stay exactly as the config names them, which is where Stage 2
+        # and manipulation-tasks look.
+        output_dir = output_dir or self.cfg.get('output_dir')
+        if output_dir:
+            self.cfg['reward_output_file'] = f"{output_dir}/reward_fn.py"
+            self.cfg['policy_output_file'] = f"{output_dir}/eureka_policy.pt"
+            self.cfg['final_metrics_file'] = f"{output_dir}/final_metrics.json"
+        self.output_dir = self.designer_root / (output_dir or "outputs")
+        # With several restarts each gets its own candidates/run<r>/ (see
+        # main_loop); candidates_dir always points at the current one.
+        self.base_candidates_dir = self.output_dir / "candidates"
+        self.candidates_dir = self.base_candidates_dir
         self.candidates_dir.mkdir(parents=True, exist_ok=True)
+        self.final_train = True
+        self.first_run = 0
+
+        # Evals in flight, so an interrupt can stop all of them, not just the
+        # one a sequential loop would be waiting on. See _evaluate_candidates.
+        self._evals_lock = threading.Lock()
+        self._live_evals = {}  # Popen -> its --output path, which pkill matches
+        self._evals_stopping = False
 
         # Docker config
         self.docker_container = self.cfg.get('docker', {}).get('container', 'fluxa-isaacsim')
@@ -126,15 +159,30 @@ class EurekaManager:
         which is how the model ended up inventing quat_conjugate and guessing
         the scene entity was named "franka" rather than "robot".
 
+        source_file may be a list: a task's generic env config (scene,
+        observations, commands) and the Franka subclass that fills in the
+        robot-specific parts -- the action space and the end-effector frames
+        the lift and drawer tasks read from.
+
         Returns "" when the source is unreachable (it lives inside the
         container), so a host-side run degrades rather than failing.
         """
         settings = self.cfg.get('env_context') or {}
-        source_path = settings.get('source_file')
-        if not source_path:
+        source_paths = settings.get('source_file')
+        if not source_paths:
             return ""
+        if isinstance(source_paths, str):
+            return self._read_env_source(Path(source_paths), settings)
 
-        path = Path(source_path)
+        sections = []
+        for source_path in source_paths:
+            source = self._read_env_source(Path(source_path), settings)
+            if source:
+                sections.append(f"# ---- {Path(source_path).name} ----\n{source}")
+        return "\n\n".join(sections)
+
+    def _read_env_source(self, path, settings):
+        """One env source file with the strip_classes removed ("" if missing)."""
         if not path.is_file():
             print(f"[eureka] env context unavailable at {path}; "
                   f"prompting without environment source")
@@ -209,6 +257,16 @@ class EurekaManager:
             self._read("prompts/code_feedback.txt"),
             self._read("prompts/code_output.tip.txt"),
         ])
+
+    @staticmethod
+    def _task_metric(metrics):
+        """(name, per-iteration curve) of the eval's ground-truth task metric.
+
+        eval_headless.py names the curve after the task's metric and records
+        that name; metrics files from before it did are reach's position_error.
+        """
+        name = metrics.get("task_metric_name") or "position_error"
+        return name, metrics.get(name) or []
 
     @staticmethod
     def _subsample_stride(values, n_points=10):
@@ -329,14 +387,14 @@ class EurekaManager:
             lines.append("No per-component reward data available.")
 
         # The task metric, reported the same way as a reward component.
-        position_errors = metrics.get("position_error", [])
-        if position_errors:
-            trajectory = [f"{v:.4f}" for v in self._subsample(position_errors)]
+        metric_name, metric_values = self._task_metric(metrics)
+        if metric_values:
+            trajectory = [f"{v:.4f}" for v in self._subsample(metric_values)]
             lines.append(
-                f"position_error: {trajectory}, "
-                f"Max: {max(position_errors):.4f}, "
-                f"Mean: {sum(position_errors) / len(position_errors):.4f}, "
-                f"Min: {min(position_errors):.4f}"
+                f"{metric_name}: {trajectory}, "
+                f"Max: {max(metric_values):.4f}, "
+                f"Mean: {sum(metric_values) / len(metric_values):.4f}, "
+                f"Min: {min(metric_values):.4f}"
             )
 
         # The fitness function selection actually ranks on. The original reports
@@ -542,7 +600,7 @@ class EurekaManager:
         other's transcript.
         """
         suffix = f"_run{self.run_index}" if getattr(self, "run_index", 0) else ""
-        path = self.designer_root / "outputs" / f"messages{suffix}.json"
+        path = self.output_dir / f"messages{suffix}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = [{"role": "system", "parts": [{"text": self.system_prompt}]}]
         payload.extend(self.messages)
@@ -617,6 +675,28 @@ class EurekaManager:
 
         return None, (f"{attempts} attempts failed; last error: "
                       f"{self._short_error(last_error)}")
+
+    def _sample_candidates(self, prompt, K):
+        """Draw K candidates from the same prompt. Returns (texts, errors).
+
+        Sequential calls left the GPU idle for 8-15 minutes at the start of every
+        iteration (16 x ~40s, plus a 2s sleep each). The samples are i.i.d. from
+        one checkpoint, so nothing orders them; rate limits are bounded by
+        llm_max_concurrency, and a 429 that still gets through is retried by
+        _generate_candidate. Results keep their index k, so candidate ids are
+        unchanged.
+        """
+        workers = max(1, min(K, self.cfg['eureka'].get('llm_max_concurrency', 8)))
+        print(f"  Querying Gemini for {K} candidates ({workers} in parallel)...")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(self._generate_candidate, [prompt] * K))
+
+        raw_responses = [text for text, _ in results]
+        llm_errors = [error for _, error in results]
+        for k, error in enumerate(llm_errors):
+            if error:
+                print(f"  Gemini call failed for candidate {k}: {error}")
+        return raw_responses, llm_errors
 
     # --- Code Extraction & Injection ---
 
@@ -794,6 +874,8 @@ class EurekaManager:
 
         # Single injection point at module level -- no text splitting.
         final_code = template.replace("# INSERT_REWARD_CODE_HERE", full_code)
+        final_code = final_code.replace(
+            DEFAULT_MDP_MODULE, self.cfg.get('reward_mdp_module', DEFAULT_MDP_MODULE))
 
         # Each candidate gets its own file and is evaluated from there. The
         # shared reward_output_file is written ONCE, at the end of the run, from
@@ -828,17 +910,24 @@ class EurekaManager:
             f.write(final_code)
         return output_path, None
 
-    def _eval_timeout(self, train_iterations):
+    def _eval_workers(self):
+        """How many candidates of an iteration train at the same time."""
+        return max(1, self.cfg['eureka'].get('eval_max_concurrency', 1))
+
+    def _eval_timeout(self, train_iterations, sharing_gpu_with=1):
         """Wall-clock budget for one headless evaluation, in seconds.
 
         The old formula was `rollout_duration + 120`, and rollout_duration is not
         in reach.yaml, so it defaulted to 30 -- a 150s ceiling covering Isaac Sim
         boot (40-90s on its own), env creation, N PPO iterations and the eval
         rollout. Most real candidates were being killed and scored as failures.
+
+        sharing_gpu_with scales it: N evals on one GPU each run up to N times
+        slower, and a healthy candidate killed by the clock scores as a failure.
         """
         startup = self.cfg['eureka'].get('eval_timeout_startup_s', 300)
         per_iter = self.cfg['eureka'].get('eval_timeout_per_iteration_s', 2.0)
-        return int(startup + per_iter * train_iterations)
+        return int((startup + per_iter * train_iterations) * sharing_gpu_with)
 
     # --- Evaluation via Subprocess ---
 
@@ -849,15 +938,9 @@ class EurekaManager:
         """
         num_envs = self.cfg['eureka'].get('eval_num_envs', 8)
 
-        # Paths as seen from INSIDE the container. The candidate's own file is
-        # evaluated, not the shared output path, so a failed candidate never
-        # contaminates what downstream stages read.
-        reward_file_container = (
-            f"{self.shared_dir}/outputs/candidates/{candidate_id}_reward.py"
-        )
-        metrics_file_container = f"{self.shared_dir}/outputs/candidates/{candidate_id}_metrics.json"
-
-        # Path as seen from the HOST (for reading results)
+        # The candidate's own file is evaluated, not the shared output path, so
+        # a failed candidate never contaminates what downstream stages read.
+        reward_file_host = self.candidates_dir / f"{candidate_id}_reward.py"
         metrics_file_host = self.candidates_dir / f"{candidate_id}_metrics.json"
 
         # Log file on host
@@ -869,28 +952,36 @@ class EurekaManager:
             metrics_file_host.unlink()
 
         cmd = self._eval_command([
-            "--reward-file", reward_file_container,
+            "--reward-file", self._container_path(reward_file_host),
             "--num-envs", str(num_envs),
             "--train-iterations", str(self.cfg['eureka'].get('train_iterations', 300)),
             "--seed", str(self.seed),
-            "--output", metrics_file_container,
-        ])
+            "--output", self._container_path(metrics_file_host),
+        ] + self._task_args())
 
         print(f"Launching headless eval: {candidate_id}")
-        print(f"Command: {' '.join(cmd[-6:])}")  # show just the script args
+        print(f"Command: {' '.join(cmd[cmd.index(self.eval_script) + 1:])}")
 
+        output_path = self._container_path(metrics_file_host)
+        proc = None
         try:
-            with open(log_file, 'w') as f:
+            with open(log_file, 'w') as f, self._evals_lock:
+                # Under the lock, so an interrupt either sees this eval and
+                # kills it or stops it from starting; none slips between the two.
+                if self._evals_stopping:
+                    return {"mean_reward": 0.0, "success_rate": 0.0, "status": "cancelled"}
                 proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
+                self._live_evals[proc] = output_path
 
             # Wait for completion with timeout
             timeout = self._eval_timeout(
-                self.cfg['eureka'].get('train_iterations', 300)
+                self.cfg['eureka'].get('train_iterations', 300),
+                sharing_gpu_with=self._eval_workers(),
             )
             returncode = proc.wait(timeout=timeout)
 
             if returncode != 0:
-                print(f"Eval process exited with code {returncode}")
+                print(f"{candidate_id}: eval process exited with code {returncode}")
                 # Print last 20 lines of log for debugging
                 self._print_log_tail(log_file, lines=20)
                 return self._recover_metrics(metrics_file_host, "process_error")
@@ -911,13 +1002,12 @@ class EurekaManager:
                 return {"mean_reward": 0.0, "success_rate": 0.0, "status": "no_metrics"}
 
         except subprocess.TimeoutExpired:
-            print(f"Eval timed out after {timeout}s, killing process...")
-            proc.kill()
-            proc.wait()
+            print(f"{candidate_id}: eval timed out after {timeout}s, killing process...")
+            self._kill_eval(proc, output_path)
             return self._recover_metrics(metrics_file_host, "timeout")
 
         except Exception as e:
-            print(f"Eval error: {e}")
+            print(f"{candidate_id}: eval error: {e}")
             return {
                 "mean_reward": 0.0,
                 "success_rate": 0.0,
@@ -926,6 +1016,71 @@ class EurekaManager:
                 "error": str(e),
                 "status": "error",
             }
+
+        finally:
+            with self._evals_lock:
+                self._live_evals.pop(proc, None)
+
+    def _evaluate_candidates(self, task, pending):
+        """Train and score each candidate in `pending`, filling in its metrics.
+
+        Candidates of an iteration are independent, and each is already its own
+        Isaac Sim process writing its own files, so several can run at once:
+        one training leaves roughly a third of the GPU idle between kernels.
+        Selection reads the results by candidate, so finishing out of order
+        changes nothing.
+
+        Ctrl-C reaches the main thread, not these. Leaving the pool normally
+        would start every queued candidate before returning, and would wait out
+        any eval still running, so an interrupt kills what is live and cancels
+        the rest.
+        """
+        def evaluate(result):
+            result["metrics"] = self.run_evaluation(
+                task, candidate_id=result["candidate_id"])
+
+        workers = min(self._eval_workers(), len(pending))
+        if workers <= 1:
+            for result in pending:
+                evaluate(result)
+            return
+
+        print(f"  Evaluating {len(pending)} candidates ({workers} at a time)...")
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            list(pool.map(evaluate, pending))
+        except BaseException:
+            print(f"  Stopping the evals still running...")
+            self._stop_evals()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown()
+
+    def _stop_evals(self):
+        """Kill every eval in flight and refuse to start any more."""
+        with self._evals_lock:
+            self._evals_stopping = True
+            live = list(self._live_evals.items())
+        for proc, output_path in live:
+            self._kill_eval(proc, output_path)
+
+    def _container_path(self, host_path):
+        """A path under the skill root, as eval_headless.py sees it.
+
+        The skill root is mounted at docker.shared_dir inside the container
+        (and IS shared_dir when running in there), so only the part below
+        designer_root carries over.
+        """
+        relative = Path(host_path).resolve().relative_to(self.designer_root.resolve())
+        return f"{self.shared_dir}/{relative.as_posix()}"
+
+    def _task_args(self):
+        """eval_headless.py flags that select the task and its success test."""
+        args = ["--task", self.cfg.get('isaac_task', DEFAULT_ISAAC_TASK)]
+        threshold = self.cfg['eureka'].get('success_threshold')
+        if threshold is not None:
+            args += ["--success-threshold", str(threshold)]
+        return args
 
     def _eval_command(self, script_args):
         """Build the command line that launches eval_headless.py.
@@ -947,6 +1102,24 @@ class EurekaManager:
 
         return ["docker", "exec", self.docker_container,
                 self.docker_python, self.eval_script] + script_args
+
+    def _kill_eval(self, proc, output_path):
+        """Kill a timed-out eval and every process it started.
+
+        proc.kill() alone only reaches proc: /isaac-sim/python.sh, the bash
+        wrapper, or from the host the `docker exec` client. The Kit python under
+        it was orphaned and held a CPU core and GPU memory for the rest of the
+        sweep. Both the wrapper and Kit carry the candidate's unique --output
+        path on their command line, so pkill on it finds them. The eval is not
+        put in its own session to make a killpg work: Ctrl-C in the terminal
+        has to keep reaching it, and so does sweep_tasks.py's group kill.
+        """
+        proc.kill()
+        proc.wait()
+        pkill = ["pkill", "-KILL", "-f", output_path]
+        if not self.in_container:
+            pkill = ["docker", "exec", self.docker_container] + pkill
+        subprocess.run(pkill, capture_output=True)
 
     def _recover_metrics(self, metrics_file_host, fallback_status):
         """Read metrics eval_headless.py wrote before its process died.
@@ -982,10 +1155,9 @@ class EurekaManager:
             with open(log_file, 'r') as f:
                 all_lines = f.readlines()
             tail = all_lines[-lines:]
-            print(f"--- Last {lines} lines of {log_file.name} ---")
-            for line in tail:
-                print(f"  {line.rstrip()}")
-            print("---")
+            # One print: evals running at once would interleave line by line.
+            print("\n".join([f"--- Last {lines} lines of {log_file.name} ---"]
+                            + [f"  {line.rstrip()}" for line in tail] + ["---"]))
         except Exception:
             pass
 
@@ -1046,19 +1218,11 @@ class EurekaManager:
             prompt = list(self.messages)
 
             # --- Sample K candidates from LLM ---
-            raw_responses = []
-            llm_errors = []
-            for k in range(K):
-                print(f"  Querying Gemini for candidate {k+1}/{K}...")
-                time.sleep(2)  # rate limit buffer
-                text, error = self._generate_candidate(prompt)
-                if error:
-                    print(f"  Gemini call failed for candidate {k}: {error}")
-                raw_responses.append(text)
-                llm_errors.append(error)
+            raw_responses, llm_errors = self._sample_candidates(prompt, K)
 
             # --- Inject and evaluate each candidate ---
             candidate_results = []  # list of (metrics, reward_path, raw_text)
+            pending = []  # the entries of candidate_results that have code to run
 
             for k, raw_text in enumerate(raw_responses):
                 candidate_id = f"iter{i}_k{k}"
@@ -1111,14 +1275,17 @@ class EurekaManager:
                     })
                     continue
 
-                # Evaluate
-                metrics = self.run_evaluation(task, candidate_id=candidate_id)
-                candidate_results.append({
-                    "metrics": metrics,
+                result = {
+                    "metrics": None,  # filled in by _evaluate_candidates
                     "reward_path": output_file,
                     "raw_text": raw_text,
                     "candidate_id": candidate_id,
-                })
+                }
+                candidate_results.append(result)
+                pending.append(result)
+
+            # Evaluate
+            self._evaluate_candidates(task, pending)
 
             # --- Select best candidate by task success ---
             executed = [r for r in candidate_results if candidate_executed(r)]
@@ -1204,8 +1371,7 @@ class EurekaManager:
             # Pairing the best candidate's own response with its reflection is
             # what makes the next iteration a mutation of that reward rather
             # than a fresh sample: the model can see the code being critiqued.
-            stride = self._subsample_stride(
-                best["metrics"].get("position_error") or [])
+            stride = self._subsample_stride(self._task_metric(best["metrics"])[1])
             feedback = self.build_feedback_prompt(best["metrics"], stride)
             self.record_exchange(best["raw_text"], feedback)
             self.save_conversation()
@@ -1224,6 +1390,48 @@ class EurekaManager:
             })
 
         return best_metrics_overall, best_reward_path_overall, best_correlation_overall
+
+    def _keep_finished_restarts(self, num_runs, iterations):
+        """For --first-run: check the restarts being kept, set aside those being redone.
+
+        Returns the best of the kept restarts as (metrics, reward path, correlation),
+        so the reward saved at the end is the best overall, not only the best of
+        this invocation.
+        """
+        if not 0 <= self.first_run < num_runs:
+            raise SystemExit(f"--first-run {self.first_run} leaves no restart to run: "
+                             f"restarts are numbered 0 to {num_runs - 1}.")
+
+        best = (None, None, None)
+        for run_index in range(self.first_run):
+            directory = self.base_candidates_dir / f"run{run_index}"
+            # plot_evolution.py cuts every restart to the iterations they all
+            # share, so one that stopped early would shorten the whole figure.
+            if not any(directory.glob(f"iter{iterations - 1}_k*_metrics.json")):
+                raise SystemExit(f"--first-run {self.first_run} keeps restart {run_index}, "
+                                 f"but {directory} did not reach iteration {iterations}.")
+            for path in directory.glob("iter*_metrics.json"):
+                try:
+                    metrics = json.loads(path.read_text())
+                except (OSError, json.JSONDecodeError):
+                    continue
+                reward = path.with_name(path.name.replace("_metrics.json", "_reward.py"))
+                if (metrics.get("status") == "success" and reward.exists()
+                        and (best[0] is None or metrics.get("success_rate", 0)
+                             > best[0].get("success_rate", 0))):
+                    best = (metrics, reward, metrics.get("reward_correlation"))
+
+        # A restart overwrites files by name, so leftovers from a partial one
+        # would be plotted as if the new search had produced them. Candidates
+        # are found by the run* prefix, so this name takes them out of the figure.
+        for run_index in range(self.first_run, num_runs):
+            directory = self.base_candidates_dir / f"run{run_index}"
+            if directory.is_dir() and any(directory.iterdir()):
+                replaced = directory.with_name(
+                    f"replaced_run{run_index}_{time.strftime('%Y%m%d_%H%M%S')}")
+                directory.rename(replaced)
+                print(f"  restart {run_index} will be redone; moved its old files to {replaced}")
+        return best
 
     def main_loop(self, task):
         print(f"Starting Fluxa Stage 1 (Eureka) for {task}...")
@@ -1247,7 +1455,15 @@ class EurekaManager:
         num_runs = self.cfg['eureka'].get('num_runs', 1)
         iterations = self.cfg['eureka']['iterations']
         K = self.cfg['eureka'].get('num_samples', 4)
-        total_evals = num_runs * iterations * K
+        best_metrics_overall = None
+        best_reward_path_overall = None
+        best_correlation_overall = None
+        if self.first_run:
+            best_metrics_overall, best_reward_path_overall, best_correlation_overall = (
+                self._keep_finished_restarts(num_runs, iterations))
+            print(f"  keeping restart(s) 0 to {self.first_run - 1}, "
+                  f"starting at restart {self.first_run}")
+        total_evals = (num_runs - self.first_run) * iterations * K
         seconds_each = self.cfg['eureka'].get('eval_seconds_estimate')
         estimate = ""
         if seconds_each:
@@ -1256,18 +1472,22 @@ class EurekaManager:
                         if hours >= 1 else
                         f", ~{total_evals * seconds_each / 60.0:.0f}min "
                         f"at {seconds_each:.0f}s each")
-        print(f"  {num_runs} run(s) x {iterations} iteration(s) x K={K} "
+        print(f"  {num_runs - self.first_run} run(s) x {iterations} iteration(s) x K={K} "
               f"= {total_evals} candidate evaluations{estimate}")
+        if self._eval_workers() > 1:
+            print(f"  evaluating {self._eval_workers()} at a time; that estimate "
+                  f"assumes one at a time, so the real run should be shorter")
 
-        best_metrics_overall = None
-        best_reward_path_overall = None
-        best_correlation_overall = None
-
-        for run_index in range(num_runs):
+        for run_index in range(self.first_run, num_runs):
             if num_runs > 1:
                 print(f"\n{'#'*60}")
                 print(f"  RESTART {run_index + 1}/{num_runs}")
                 print(f"{'#'*60}")
+                # Candidate ids are iter<i>_k<k> in every restart, so sharing
+                # one directory let each restart overwrite the last one's files
+                # -- and plot_evolution.py needs one directory per search.
+                self.candidates_dir = self.base_candidates_dir / f"run{run_index}"
+                self.candidates_dir.mkdir(parents=True, exist_ok=True)
 
             metrics, reward_path, correlation = self.run_search(task, run_index)
 
@@ -1306,6 +1526,9 @@ class EurekaManager:
                       f"{best_correlation_overall:+.3f}")
             print(f"   Best metrics: {best_metrics_overall}")
 
+        if best_reward_path_overall and not self.final_train:
+            print("\n Final training skipped (--skip-final-train).")
+        elif best_reward_path_overall:
             # Long training run to produce checkpoint for Stage 2
             print(f"\n{'='*60}")
             print(f"   Final training with best reward")
@@ -1318,9 +1541,9 @@ class EurekaManager:
             policy_rel = self.cfg.get('policy_output_file', './outputs/eureka_policy.pt')
             final_metrics_rel = self.cfg.get('final_metrics_file', './outputs/final_metrics.json')
 
-            reward_file_container = f"{self.shared_dir}/{self.cfg['reward_output_file']}"
-            policy_path = f"{self.shared_dir}/{policy_rel}"
-            final_metrics_path = f"{self.shared_dir}/{final_metrics_rel}"
+            reward_file_container = self._container_path(final_output)
+            policy_path = self._container_path(self.designer_root / policy_rel)
+            final_metrics_path = self._container_path(self.designer_root / final_metrics_rel)
 
             cmd = self._eval_command([
                 "--reward-file", reward_file_container,
@@ -1329,10 +1552,10 @@ class EurekaManager:
                 "--seed", str(self.seed),
                 "--save-policy", policy_path,
                 "--output", final_metrics_path,
-            ])
+            ] + self._task_args())
 
             print(f"Training for {final_train_iters} iterations...")
-            log_file = self.candidates_dir / "final_train.log"
+            log_file = self.base_candidates_dir / "final_train.log"
 
             try:
                 with open(log_file, 'w') as f:
@@ -1371,8 +1594,7 @@ class EurekaManager:
 
             except subprocess.TimeoutExpired:
                 print(f"  Final training timed out, killing...")
-                proc.kill()
-                proc.wait()
+                self._kill_eval(proc, final_metrics_path)
 
             except Exception as e:
                 # The search itself already succeeded at this point; a failure to
@@ -1389,9 +1611,21 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--task", default="franka-reach")
+    parser.add_argument("--task", default=None,
+                        help="Key into the config's robots: block "
+                             "(default: the config's task_name).")
     parser.add_argument("--config", default="cfg/reach.yaml",
-                        help="Path to the stage config (default: cfg/reach.yaml).")
+                        help="Path to the stage config (default: cfg/reach.yaml). "
+                             "Task configs live in cfg/tasks/.")
+    parser.add_argument("--out-dir", default=None,
+                        help="Directory, relative to the skill root, for this "
+                             "run's candidates, transcript, reward, policy and "
+                             "metrics (default: the config's output_dir, else "
+                             "outputs/ at the config's own paths).")
+    parser.add_argument("--skip-final-train", action="store_true",
+                        help="Stop after the search: save the best reward but do "
+                             "not run the long final training. The evolution "
+                             "figure needs only the search.")
 
     # Scope overrides, so reach.yaml can stay at the paper's settings while a
     # shorter pass is run from the command line. The full setting is 5 runs x 5
@@ -1399,6 +1633,11 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=None,
                         help="Override eureka.num_runs (paper: 5). Use --runs 1 "
                              "for a single search, roughly a fifth of the time.")
+    parser.add_argument("--first-run", type=int, default=0,
+                        help="Keep restarts before this one and start here, counting "
+                             "from 0: --runs 2 --first-run 1 keeps run0 and runs run1. "
+                             "A finished search can be extended this way; without "
+                             "it, every restart is redone and overwritten.")
     parser.add_argument("--iterations", type=int, default=None,
                         help="Override eureka.iterations (paper: 5).")
     parser.add_argument("--num-samples", type=int, default=None,
@@ -1406,18 +1645,24 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=None,
                         help="Override eureka.seed. Shared by every candidate in "
                              "a run so the comparison isolates the reward.")
+    parser.add_argument("--eval-concurrency", type=int, default=None,
+                        help="Override eureka.eval_max_concurrency: candidates "
+                             "training at the same time on the GPU.")
     args = parser.parse_args()
 
-    manager = EurekaManager(args.config)
+    manager = EurekaManager(args.config, output_dir=args.out_dir)
+    manager.final_train = not args.skip_final_train
+    manager.first_run = args.first_run
 
     for flag, key in (("runs", "num_runs"),
                       ("iterations", "iterations"),
                       ("num_samples", "num_samples"),
-                      ("seed", "seed")):
+                      ("seed", "seed"),
+                      ("eval_concurrency", "eval_max_concurrency")):
         value = getattr(args, flag)
         if value is not None:
             print(f"[eureka] override: {key} = {value} "
                   f"(config has {manager.cfg['eureka'].get(key)})")
             manager.cfg['eureka'][key] = value
 
-    manager.main_loop(args.task)
+    manager.main_loop(args.task or manager.cfg['task_name'])

@@ -1,0 +1,52 @@
+# Franka Open-Drawer (Isaac Lab's "cabinet" task). Overlay on reach.yaml (see
+# scripts/task_config.py): only what differs from reach is listed.
+extends: ../reach.yaml
+
+task_name: franka-drawer
+isaac_task: Isaac-Open-Drawer-Franka-v0
+reward_mdp_module: isaaclab_tasks.manager_based.manipulation.cabinet.mdp
+reward_signature_file: "./prompts/reward_signature_drawer.txt"
+plot_title: Franka Open Drawer
+output_dir: ./outputs/tasks/drawer
+
+eureka:
+  # Isaac Lab's reference is 4096 envs x 400 iterations x 96 steps (157M);
+  # this is ~25% of that. Measured 2026-10-28: human baseline 0.927 (drawer
+  # held at ~0.38m), 431s of training -- the budget is enough. Each PPO
+  # iteration collects 96 steps per env against reach's 24, so an iteration
+  # costs several times reach's -- hence the larger per-iteration timeout.
+  eval_num_envs: 2048
+  train_iterations: 200
+  final_train_iterations: 400
+  eval_seconds_estimate: 470
+  eval_timeout_per_iteration_s: 4.0
+  # Success: top drawer opened by more than this many metres. Defaults to
+  # TASK_METRICS in eval_headless.py (0.3, the "open_hard" stage of Isaac
+  # Lab's multi_stage_open_drawer); uncomment to override.
+  # success_threshold: 0.3
+
+env_context:
+  source_file:
+    - "/isaac-sim/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/cabinet/cabinet_env_cfg.py"
+    - "/isaac-sim/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/cabinet/config/franka/joint_pos_env_cfg.py"
+  strip_classes:
+    - RewardsCfg
+  scene_entities:
+    - cabinet
+    - ee_frame
+    - cabinet_frame
+    - plane
+    - light
+
+task_description: >
+  The robot must grasp the handle of the cabinet's top drawer and pull the
+  drawer open, then keep it open. The gripper is a binary open/close action.
+  Success is the top drawer (joint "drawer_top_joint") being open by more than
+  0.3m.
+
+robots:
+  franka-drawer:
+    ee_body_name: "panda_hand"
+    asset_name: "robot"
+    joint_pattern: "panda_joint.*"
+    num_joints: 7

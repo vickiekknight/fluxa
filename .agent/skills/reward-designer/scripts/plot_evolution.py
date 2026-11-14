@@ -147,13 +147,9 @@ def main():
         ax.axhline(ablation[0], color=ABLATION_COLOR, linewidth=1.5, linestyle="--",
                    label="Eureka w/o Evolution", zorder=2)
 
-    # Fit the y range to what is drawn rather than 0..1: the curves of interest
-    # sit close together near the top and would flatten into one line otherwise.
-    drawn = [m - s for m, s in zip(means, stds)] + [m + s for m, s in zip(means, stds)]
-    drawn += [line[0] for line in (human, ablation) if line]
-    low, high = min(drawn), max(drawn)
-    pad = max(0.05, (high - low) * 0.15)
-    ax.set_ylim(max(0.0, low - pad), min(1.0, high + pad))
+    # Full 0..1 range so figures of different tasks share one scale and small
+    # gaps are not magnified into apparent trends.
+    ax.set_ylim(0.0, 1.0)
     ax.set_xticks(iterations)
 
     ax.set_title(args.title, color=INK_PRIMARY, fontsize=11)

@@ -1,0 +1,57 @@
+# Franka Lift-Cube. Overlay on reach.yaml (see scripts/task_config.py): only
+# what differs from reach is listed; K, iterations, retries and docker paths
+# are inherited so they cannot drift between tasks.
+extends: ../reach.yaml
+
+task_name: franka-lift
+isaac_task: Isaac-Lift-Cube-Franka-v0
+reward_mdp_module: isaaclab_tasks.manager_based.manipulation.lift.mdp
+reward_signature_file: "./prompts/reward_signature_lift.txt"
+plot_title: Franka Lift Cube
+# Keeps this task's reward/policy/metrics out of outputs/, where Stage 2 reads
+# reach's. sweep_tasks.py passes its own --out-dir instead.
+output_dir: ./outputs/tasks/lift
+
+eureka:
+  # Isaac Lab's reference is 4096 envs x 1500 iterations (147M steps).
+  # Measured 2026-10-28 at 2048 x 750 (37M): human baseline 0.000, 324s of
+  # training. Reaching was learned, lifting never was (fine goal tracking
+  # stayed at exactly 0), and the curriculum -- since disabled for the human
+  # reward too -- then crushed it. 4096 x 1000 is ~65% of the reference.
+  # Measured 2026-10-28 at 4096 x 1000, curriculum off: human baseline 0.819,
+  # 531s of training; lifting is learned by ~iteration 250.
+  eval_num_envs: 4096
+  train_iterations: 1000
+  final_train_iterations: 1500
+  eval_seconds_estimate: 580
+  eval_timeout_per_iteration_s: 2.0
+  # Success: cube centre within this many metres of the commanded goal.
+  # Defaults to TASK_METRICS in eval_headless.py (0.05); uncomment to override.
+  # success_threshold: 0.05
+
+env_context:
+  source_file:
+    - "/isaac-sim/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/lift/lift_env_cfg.py"
+    - "/isaac-sim/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/lift/config/franka/joint_pos_env_cfg.py"
+  strip_classes:
+    - RewardsCfg
+    - CurriculumCfg
+  scene_entities:
+    - object
+    - ee_frame
+    - table
+    - plane
+    - light
+
+task_description: >
+  The robot must pick up the cube from the table and carry it to the target 3D
+  position given by the "object_pose" command, then hold it there. The gripper
+  is a binary open/close action. Success is the cube's centre being within 5cm
+  of the commanded target position.
+
+robots:
+  franka-lift:
+    ee_body_name: "panda_hand"
+    asset_name: "robot"
+    joint_pattern: "panda_joint.*"
+    num_joints: 7

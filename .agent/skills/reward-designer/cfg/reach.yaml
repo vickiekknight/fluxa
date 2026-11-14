@@ -66,6 +66,22 @@ eureka:
   # K it ends the run outright. Delay is backoff * attempt (linear).
   llm_max_attempts: 4
   llm_backoff_seconds: 5
+  # Give up on a Gemini request after this long with no response, then retry as
+  # above. With no limit, one stuck request appears to have stalled a sweep for
+  # days. Normal responses take about 40s. If every attempt times out, that
+  # candidate fails and the iteration continues without it.
+  llm_timeout_s: 300
+  # The K samples of an iteration are requested this many at a time. One at a
+  # time, 16 samples kept the GPU idle 8-15 minutes per iteration. Lower it if
+  # 429s start exhausting llm_max_attempts.
+  llm_max_concurrency: 8
+  # Candidates of an iteration training at the same time, each its own Isaac Sim
+  # process on the one GPU (about 2.8GB each at 4096 envs). They only share
+  # time on the GPU, so results should not change and each one runs slower;
+  # the timeout scales with this value. Measure before raising it:
+  # tests/measure_eval_concurrency.py. A value too high shows up as candidates
+  # failing, which reads as bad rewards, so watch the execute rate.
+  eval_max_concurrency: 1
   # When every candidate in an iteration fails, record the error exchange so the
   # next iteration can see what went wrong. The original only does this at K==1;
   # with K>1 it repeats from the unchanged message checkpoint, so the model
@@ -98,6 +114,16 @@ task_description: >
   with the correct orientation.
 
 task_name: franka-reach
+
+# --- Task selection ---
+# Isaac Lab gym id eval_headless.py builds the env and the PPO config from; it
+# must have an entry in eval_headless.py's TASK_METRICS, which also defines the
+# success test (override its threshold with eureka.success_threshold).
+isaac_task: Isaac-Reach-Franka-v0
+# Imported as `mdp` in every generated reward file (templates/reward_template.py).
+reward_mdp_module: isaaclab_tasks.manager_based.manipulation.reach.mdp
+# Title of this task's figure5_evolution.png.
+plot_title: Franka Reach
 
 # --- Paths (relative to designer_root) ---
 designer_root: "."

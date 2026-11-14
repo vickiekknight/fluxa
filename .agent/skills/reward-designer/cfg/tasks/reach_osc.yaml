@@ -1,0 +1,35 @@
+# Franka Reach under operational-space control. Same scene, command and success
+# test as reach.yaml -- only the action space differs (end-effector pose
+# targets plus impedance gains instead of joint positions), which is what makes
+# it a separate reward-design problem. Overlay on reach.yaml.
+extends: ../reach.yaml
+
+task_name: franka-reach-osc
+isaac_task: Isaac-Reach-Franka-OSC-v0
+plot_title: Franka Reach (OSC)
+output_dir: ./outputs/tasks/reach_osc
+
+eureka:
+  # Reach's budget. Measured 2026-10-28: human baseline 0.489, 115s of
+  # training (OSC adds per-step mass-matrix work over reach's 81s).
+  eval_seconds_estimate: 140
+
+env_context:
+  source_file:
+    - "/isaac-sim/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/reach/reach_env_cfg.py"
+    - "/isaac-sim/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/reach/config/franka/osc_env_cfg.py"
+
+task_description: >
+  The robot must move its end-effector to the target 3D pose specified in the
+  command. The arm is driven by an operational-space controller: actions are
+  end-effector pose targets and impedance gains, not joint positions. The
+  motion should be smooth, avoiding sudden jerks (action rate penalty).
+  Success is defined as the end-effector staying within 5cm of the target
+  position with the correct orientation.
+
+robots:
+  franka-reach-osc:
+    ee_body_name: "panda_hand"
+    asset_name: "robot"
+    joint_pattern: "panda_joint.*"
+    num_joints: 7
