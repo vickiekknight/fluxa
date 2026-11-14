@@ -1,0 +1,18 @@
+# Asset sources the downloader fetches and the catalogue is built from.
+# One entry per Hugging Face repo: adding a publisher is a new entry here.
+sources:
+  - repo_id: nvidia/simready-assets
+    repo_type: dataset
+    # Pinned so a resumed download and every catalogue entry refer to the
+    # same files. Quoted: an all-digit-and-e hash would otherwise parse as a
+    # float. To move to a newer revision, change it here, then re-run
+    # download_assets.py and build_catalog.py.
+    revision: "7879e0e50423290300ac20ecd6e727325f680b60"
+    local_dir: assets/simready      # relative to the repo root
+    # fnmatch patterns ("*" also matches "/"), applied to repo paths.
+    ignore_patterns:
+      # Byte-identical to the Textures/ copies (same LFS hashes on 26 sampled
+      # assets) and referenced by no .usda file; 42% of the sampled bytes.
+      - "*/simready_usd/source_assets/*.png"
+      # Texture previews for Omniverse's file browser; no material uses them.
+      - "*/Textures/.thumbs/*"
