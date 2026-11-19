@@ -28,14 +28,18 @@ import math
 import argparse
 
 # -- Asset path setup (must happen before any Isaac imports) ---
-S3_ROOT_50 = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.0"
-ISAAC_DIR  = S3_ROOT_50 + "/Isaac"
+# Isaac Sim's asset-server folder for the installed Isaac Sim version, from
+# the image's OMNI_SERVER (Dockerfile) -- so an Isaac Sim upgrade changes it
+# in one place. Hard-coded to 5.0 until the 5.0 -> 5.1 upgrade (2026-11-18).
+ASSET_ROOT = os.environ.get(
+    "OMNI_SERVER", "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1")
+ISAAC_DIR  = ASSET_ROOT + "/Isaac"
 LAB_DIR    = ISAAC_DIR  + "/IsaacLab"
 
-os.environ["NUCLEUS_ASSET_ROOT_DIR"] = S3_ROOT_50
+os.environ["NUCLEUS_ASSET_ROOT_DIR"] = ASSET_ROOT
 os.environ["ISAAC_NUCLEUS_DIR"]      = ISAAC_DIR
 os.environ["ISAACLAB_NUCLEUS_DIR"]   = LAB_DIR
-os.environ["NVIDIA_NUCLEUS_DIR"]     = S3_ROOT_50 + "/NVIDIA"
+os.environ["NVIDIA_NUCLEUS_DIR"]     = ASSET_ROOT + "/NVIDIA"
 
 # -- Launch Isaac Sim headless ----
 from isaaclab.app import AppLauncher
@@ -53,8 +57,8 @@ from isaaclab_tasks.manager_based.manipulation.reach.reach_env_cfg import ReachE
 from isaaclab.envs import ManagerBasedRLEnv
 
 # Force-overwrite asset paths
-asset_utils.NUCLEUS_ASSET_ROOT_DIR = S3_ROOT_50
-asset_utils.NVIDIA_NUCLEUS_DIR     = S3_ROOT_50 + "/NVIDIA"
+asset_utils.NUCLEUS_ASSET_ROOT_DIR = ASSET_ROOT
+asset_utils.NVIDIA_NUCLEUS_DIR     = ASSET_ROOT + "/NVIDIA"
 asset_utils.ISAAC_NUCLEUS_DIR      = ISAAC_DIR
 asset_utils.ISAACLAB_NUCLEUS_DIR   = LAB_DIR
 FRANKA_PANDA_CFG.spawn.usd_path = LAB_DIR + "/Robots/FrankaEmika/panda_instanceable.usd"

@@ -18,14 +18,20 @@
 #   https://catalog.ngc.nvidia.com/orgs/nvidia/containers/isaac-sim
 # ============================================================
 
-FROM nvcr.io/nvidia/isaac-sim:5.0.0
+# 5.1, not 5.0: Isaac Lab v2.3.2 (below) calls wp.transform_compose in its
+# Fabric code path, which 5.0's bundled Warp (1.7.1) lacks -- moving a camera
+# with Fabric on failed with WarpCodegenError. Isaac Lab's install docs
+# recommend 5.1.0 for v2.3.
+FROM nvcr.io/nvidia/isaac-sim:5.1.0
 
 # ── Environment ───────────────────────────────────────────────
+# OMNI_SERVER is the asset-server folder for this Isaac Sim version; fluxa's
+# scripts read their asset root from it, so keep it in step with FROM.
 ENV ACCEPT_EULA=Y \
     PRIVACY_CONSENT=Y \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=all \
-    OMNI_SERVER=https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.0 \
+    OMNI_SERVER=https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1 \
     DEBIAN_FRONTEND=noninteractive \
     TERM=xterm
 
@@ -79,6 +85,13 @@ RUN git clone https://github.com/NVlabs/curobo.git /isaac-sim/curobo \
 COPY requirements.txt /tmp/fluxa_requirements.txt
 RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
     -r /tmp/fluxa_requirements.txt
+
+# ── OpenUSD bindings for the asset catalogue ─────────────────
+# Isaac Sim's Python has `pxr` only inside a running Kit app. usd-core goes in
+# its own folder, not site-packages, where a second pxr could shadow Kit's in
+# the sim processes; only asset-library's usd_facts.py puts it on sys.path.
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir \
+    --target /opt/usd-core usd-core==26.11
 
 # ── Fluxa source ─────────────────────────────────────────────
 COPY . /isaac-sim/fluxa

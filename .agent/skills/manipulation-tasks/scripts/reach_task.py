@@ -35,14 +35,18 @@ from common.schemas import DiscoveredConfig
 RUN_TASK_CODE_TEMPLATE = """
 import os
 
-S3_ROOT_50 = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.0"
-ISAAC_DIR = S3_ROOT_50 + "/Isaac"
+# Isaac Sim's asset-server folder for the installed Isaac Sim version, from
+# the image's OMNI_SERVER (Dockerfile) -- so an Isaac Sim upgrade changes it
+# in one place. Hard-coded to 5.0 until the 5.0 -> 5.1 upgrade (2026-11-18).
+ASSET_ROOT = os.environ.get(
+    "OMNI_SERVER", "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1")
+ISAAC_DIR = ASSET_ROOT + "/Isaac"
 LAB_DIR = ISAAC_DIR + "/IsaacLab"
 
-os.environ["NUCLEUS_ASSET_ROOT_DIR"] = S3_ROOT_50
+os.environ["NUCLEUS_ASSET_ROOT_DIR"] = ASSET_ROOT
 os.environ["ISAAC_NUCLEUS_DIR"] = ISAAC_DIR
 os.environ["ISAACLAB_NUCLEUS_DIR"] = LAB_DIR
-os.environ["NVIDIA_NUCLEUS_DIR"] = S3_ROOT_50 + "/NVIDIA"
+os.environ["NVIDIA_NUCLEUS_DIR"] = ASSET_ROOT + "/NVIDIA"
 
 import math
 import time
@@ -184,8 +188,8 @@ task_configs = {{
 }}
 
 import isaaclab.utils.assets as asset_utils
-asset_utils.NUCLEUS_ASSET_ROOT_DIR = S3_ROOT_50
-asset_utils.NVIDIA_NUCLEUS_DIR = S3_ROOT_50 + "/NVIDIA"
+asset_utils.NUCLEUS_ASSET_ROOT_DIR = ASSET_ROOT
+asset_utils.NVIDIA_NUCLEUS_DIR = ASSET_ROOT + "/NVIDIA"
 asset_utils.ISAAC_NUCLEUS_DIR = ISAAC_DIR
 asset_utils.ISAACLAB_NUCLEUS_DIR = LAB_DIR
 
@@ -257,12 +261,12 @@ if hasattr(env_cfg.scene, "table"):
 # Patches for USD path errors 
 for marker_cfg in env_cfg.commands.ee_pose.goal_pose_visualizer_cfg.markers.values():
     if getattr(marker_cfg, "usd_path", None) and marker_cfg.usd_path.startswith("None"):
-        marker_cfg.usd_path = marker_cfg.usd_path.replace("None", S3_ROOT_50, 1)
+        marker_cfg.usd_path = marker_cfg.usd_path.replace("None", ASSET_ROOT, 1)
 
 if hasattr(env_cfg.commands.ee_pose, "current_pose_visualizer_cfg"):
     for marker_cfg in env_cfg.commands.ee_pose.current_pose_visualizer_cfg.markers.values():
         if getattr(marker_cfg, "usd_path", None) and marker_cfg.usd_path.startswith("None"):
-            marker_cfg.usd_path = marker_cfg.usd_path.replace("None", S3_ROOT_50, 1)
+            marker_cfg.usd_path = marker_cfg.usd_path.replace("None", ASSET_ROOT, 1)
 
 # === Reward modifications (from reward-designer Stage 1) ===
 # Injected code, if any, should operate on `env_cfg`

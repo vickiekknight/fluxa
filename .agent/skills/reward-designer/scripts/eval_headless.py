@@ -32,14 +32,18 @@ from collections import defaultdict, namedtuple
 from dataclasses import MISSING
 
 # -- Asset path setup (must happen before any Isaac imports) ---
-S3_ROOT_50 = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.0"
-ISAAC_DIR  = S3_ROOT_50 + "/Isaac"
+# Isaac Sim's asset-server folder for the installed Isaac Sim version, from
+# the image's OMNI_SERVER (Dockerfile) -- so an Isaac Sim upgrade changes it
+# in one place. Hard-coded to 5.0 until the 5.0 -> 5.1 upgrade (2026-11-18).
+ASSET_ROOT = os.environ.get(
+    "OMNI_SERVER", "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1")
+ISAAC_DIR  = ASSET_ROOT + "/Isaac"
 LAB_DIR    = ISAAC_DIR  + "/IsaacLab"
 
-os.environ["NUCLEUS_ASSET_ROOT_DIR"] = S3_ROOT_50
+os.environ["NUCLEUS_ASSET_ROOT_DIR"] = ASSET_ROOT
 os.environ["ISAAC_NUCLEUS_DIR"]      = ISAAC_DIR
 os.environ["ISAACLAB_NUCLEUS_DIR"]   = LAB_DIR
-os.environ["NVIDIA_NUCLEUS_DIR"]     = S3_ROOT_50 + "/NVIDIA"
+os.environ["NVIDIA_NUCLEUS_DIR"]     = ASSET_ROOT + "/NVIDIA"
 
 # End-effector body used for the env config and the ground-truth task metric.
 # TODO: should come from workspace-exploration's task_spec.json (ee_body_name),
@@ -60,8 +64,8 @@ import isaaclab.utils.assets as asset_utils
 # bake `f"{ISAAC_NUCLEUS_DIR}/..."` into their USD paths when their module is
 # imported, so a patch applied afterwards never reaches them. pin_asset_paths
 # below re-pins the scene after construction for anything imported earlier.
-asset_utils.NUCLEUS_ASSET_ROOT_DIR = S3_ROOT_50
-asset_utils.NVIDIA_NUCLEUS_DIR     = S3_ROOT_50 + "/NVIDIA"
+asset_utils.NUCLEUS_ASSET_ROOT_DIR = ASSET_ROOT
+asset_utils.NVIDIA_NUCLEUS_DIR     = ASSET_ROOT + "/NVIDIA"
 asset_utils.ISAAC_NUCLEUS_DIR      = ISAAC_DIR
 asset_utils.ISAACLAB_NUCLEUS_DIR   = LAB_DIR
 
@@ -266,7 +270,7 @@ def pin_asset_paths(scene_cfg):
         spawn = getattr(entity, "spawn", None)
         usd_path = getattr(spawn, "usd_path", None)
         if isinstance(usd_path, str) and "/Isaac/" in usd_path:
-            spawn.usd_path = S3_ROOT_50 + usd_path[usd_path.rfind("/Isaac/"):]
+            spawn.usd_path = ASSET_ROOT + usd_path[usd_path.rfind("/Isaac/"):]
 
 
 def disable_debug_vis(env_cfg):
