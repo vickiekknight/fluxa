@@ -9,3 +9,5 @@ __pycache__/
 __pycache__/
 *.pyc
 cuda-ubuntu2404.pin
+
+assets/

@@ -34,6 +34,13 @@ services:
       - ACCEPT_EULA=Y
       - PRIVACY_CONSENT=Y
       - GEMINI_API_KEY=${GEMINI_API_KEY}
+      # Hugging Face read token for asset-library downloads; optional, but
+      # without one the anonymous rate limits are lower.
+      - HF_TOKEN=${HF_TOKEN:-}
+      # Weights & Biases key for reward-designer's training logs. From .env,
+      # so recreating the container no longer loses the login (it used to live
+      # only in the container's /root/.netrc).
+      - WANDB_API_KEY=${WANDB_API_KEY:-}
       - DISPLAY=
       - OMNI_KIT_ALLOW_ROOT=1
       

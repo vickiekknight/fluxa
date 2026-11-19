@@ -35,6 +35,8 @@ except ImportError as err:
         f"install them into the running container: /isaac-sim/python.sh -m pip install "
         f"--target {USD_CORE_DIR} usd-core==26.11") from err
 
+from catalog import WARNING_CODES  # noqa: E402
+
 # The engine the catalogue describes an asset under: Isaac Lab 2.x is PhysX.
 ENGINE = "PhysX"
 
@@ -70,6 +72,14 @@ def _num(value):
     except (TypeError, ValueError):
         return None
     return round(value, 6) if math.isfinite(value) else None
+
+
+def _warn(warnings, code, message):
+    """Record a catalogue warning. Codes are fixed (catalog.WARNING_CODES) so
+    search can filter on them; an unknown one is a bug here, not in the data."""
+    if code not in WARNING_CODES:
+        raise ValueError(f"unknown warning code {code!r}; add it to catalog.WARNING_CODES")
+    warnings.append({"code": code, "message": message})
 
 
 def simready_metadata(stage):
@@ -171,11 +181,13 @@ def _joint(prim, root, meters_per_unit, warnings):
     # assets lose both bodies of a joint that way. One missing body means the
     # other is attached to the world, which pins a prop in place if fixed.
     if info["body0"] is None and info["body1"] is None:
-        warnings.append(f"joint {prim.GetName()} connects no bodies, so it does nothing "
-                        f"in sim; the parts it should hold may come apart")
+        _warn(warnings, "joint_no_bodies",
+              f"joint {prim.GetName()} connects no bodies, so it does nothing "
+              f"in sim; the parts it should hold may come apart")
     elif info["body0"] is None or info["body1"] is None:
-        warnings.append(f"joint {prim.GetName()} ({kind}) attaches its body to the world"
-                        + (", so that body can't move" if kind == "fixed" else ""))
+        _warn(warnings, "joint_to_world",
+              f"joint {prim.GetName()} ({kind}) attaches its body to the world"
+              + (", so that body can't move" if kind == "fixed" else ""))
     if kind in ("revolute", "prismatic"):
         typed = (UsdPhysics.RevoluteJoint if kind == "revolute" else UsdPhysics.PrismaticJoint)(prim)
         scale = 1.0 if kind == "revolute" else meters_per_unit
@@ -189,7 +201,8 @@ def _joint(prim, root, meters_per_unit, warnings):
         )
         if (kind == "revolute" and lower is not None and upper is not None
                 and 0 < upper - lower < SUSPICIOUS_REVOLUTE_RANGE_DEG):
-            warnings.append(
+            _warn(
+                warnings, "joint_maybe_radians",
                 f"joint {prim.GetName()} turns only {upper - lower:.2f} deg; USD limits "
                 f"are degrees, so it may have been authored in radians")
     return info
@@ -238,7 +251,7 @@ def read_facts(stage):
             unknown += 1
     mass = _num(mass) if bodies and not unknown else None
     if unknown:
-        warnings.append(f"{unknown} of {len(bodies)} rigid bodies have no authored mass "
+        _warn(warnings, "mass_unknown", f"{unknown} of {len(bodies)} rigid bodies have no authored mass "
                         f"(density only)")
 
     # Measured without the default prim's own transform: Isaac Lab places the
@@ -247,16 +260,16 @@ def read_facts(stage):
     box = cache.ComputeUntransformedBound(root).ComputeAlignedRange()
     if box.IsEmpty():
         bbox_min = bbox_max = size = None
-        warnings.append("no geometry to measure a bounding box from")
+        _warn(warnings, "no_geometry", "no geometry to measure a bounding box from")
     else:
         bbox_min = [_num(v * meters_per_unit) for v in box.GetMin()]
         bbox_max = [_num(v * meters_per_unit) for v in box.GetMax()]
         size = [_num(hi - lo) for lo, hi in zip(bbox_min, bbox_max)]
     xformable = UsdGeom.Xformable(root)
     if xformable and xformable.GetLocalTransformation() != Gf.Matrix4d(1.0):
-        warnings.append("default prim has its own transform; size is measured without it")
+        _warn(warnings, "root_transform", "default prim has its own transform; size is measured without it")
     if up_axis != "Z":
-        warnings.append(f"up axis is {up_axis}; Isaac Lab is Z-up")
+        _warn(warnings, "not_z_up", f"up axis is {up_axis}; Isaac Lab is Z-up")
 
     meta = simready_metadata(stage)
     meta_mass = _num(meta.get("mass"))
@@ -264,11 +277,11 @@ def read_facts(stage):
     if mass is None and meta_mass:
         mass, mass_source = meta_mass, "metadata"
     elif mass is not None and meta_mass and abs(mass - meta_mass) > METADATA_TOLERANCE * meta_mass:
-        warnings.append(f"scene mass {mass:.4g} kg, metadata says {meta_mass:.4g} kg")
+        _warn(warnings, "metadata_mass_mismatch", f"scene mass {mass:.4g} kg, metadata says {meta_mass:.4g} kg")
     if mass and size and all(side > 0 for side in size):
         density = mass / (size[0] * size[1] * size[2])
         if density > MAX_PLAUSIBLE_DENSITY:
-            warnings.append(f"mass {mass:.4g} kg in a {size} m box is at least "
+            _warn(warnings, "impossible_density", f"mass {mass:.4g} kg in a {size} m box is at least "
                             f"{density:,.0f} kg/m^3, denser than any material: mass or "
                             f"scale is wrong")
     try:
@@ -277,13 +290,13 @@ def read_facts(stage):
         claimed = None
     if size and claimed and len(claimed) == 3 and any(
             abs(a - b) > max(METADATA_TOLERANCE * b, 0.001) for a, b in zip(size, claimed)):
-        warnings.append(f"size {size} m, metadata asset_extents {[_num(v) for v in claimed]}")
+        _warn(warnings, "metadata_size_mismatch", f"size {size} m, metadata asset_extents {[_num(v) for v in claimed]}")
     try:
         claimed_bodies = int(meta["rigid_body_count"])
     except (KeyError, TypeError, ValueError):
         claimed_bodies = None
     if claimed_bodies is not None and claimed_bodies != len(bodies):
-        warnings.append(f"{len(bodies)} rigid bodies, metadata says {claimed_bodies}")
+        _warn(warnings, "metadata_body_count_mismatch", f"{len(bodies)} rigid bodies, metadata says {claimed_bodies}")
 
     return {
         "rigid_bodies": len(bodies),

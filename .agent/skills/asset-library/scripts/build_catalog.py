@@ -186,7 +186,9 @@ def main(argv=None):
     print("  this run: " + ", ".join(f"{name} {counts[name]}" for name in
                                      ("read", "unchanged", "still downloading", "rejected")))
     print("  kinds: " + ", ".join(f"{kind} {kinds[kind]}" for kind in sorted(kinds)))
-    print(f"  with warnings: {sum(bool(row['warnings']) for row in ordered)}")
+    codes = Counter(warning["code"] for row in ordered for warning in row["warnings"])
+    print(f"  with warnings: {sum(bool(row['warnings']) for row in ordered)} assets"
+          + (" (" + ", ".join(f"{code} {n}" for code, n in codes.most_common()) + ")" if codes else ""))
     if rejects:
         print(f"  rejects: {rejects_path}")
     print(f"  {time.time() - started:.1f}s")

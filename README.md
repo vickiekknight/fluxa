@@ -35,7 +35,7 @@ docker compose build
 
 ```
 
-This installs Isaac Lab v2.3.2, compiles cuRobo v0.7.7 against CUDA 12.8, and installs FLUXA's Python dependencies on top of the Isaac Sim 5.0.0 base image.
+This installs Isaac Lab v2.3.2, compiles cuRobo v0.7.7 against CUDA 12.8, and installs FLUXA's Python dependencies on top of the Isaac Sim 5.1.0 base image.
 
 7. Start the container:
 
@@ -277,7 +277,7 @@ FLUXA is organized as three Agent Skills under `.agent/skills/`, plus a small sh
  
 ```
 fluxa/
-├── Dockerfile                    # Isaac Sim 5.0 + Isaac Lab + cuRobo + Fluxa deps
+├── Dockerfile                    # Isaac Sim 5.1 + Isaac Lab + cuRobo + Fluxa deps
 ├── docker-compose.yml            # build/run, GPU reservations, repo mount, GEMINI_API_KEY
 ├── requirements.txt              # Fluxa Python deps (installed into Isaac Sim's python)
 ├── .env.example                  # template for the GEMINI_API_KEY .env file
@@ -297,7 +297,7 @@ fluxa/
 This skill discovers the reachable workspace and safe joint configs for a robot and writes them to `discovered_config.json`.
  
 `scripts/run_skill.py` is the top-level entry point (NL description → `discovered_config.json`). It uses:
-- **A task parser**, `parser/task_parser.py` (`parse_task_description`), which turns the natural-language prompt into a `task_spec` (task type, robot name, EE body name, objects, constraints). It uses Gemini structured output, falling back to keyword matching when no API key is set or the call fails. It emits an *open* `task_type` — deciding whether a task is supported is the caller's job, not the parser's.
+- **A task parser**, `.agent/skills/common/task_parser.py` (`parse_task_description`), shared by the whole pipeline, which turns the natural-language prompt into a `task_spec` (task type, robot name, EE body name, objects, constraints). It uses Gemini structured output, falling back to keyword matching when no API key is set or the call fails. It emits an *open* `task_type` — deciding whether a task is supported is the caller's job, not the parser's.
 - **The probes**, in `probes/`: `workspace_probe.py` (Monte-Carlo FK sampling of the reachable envelope), `joint_limits_probe.py` (rejection sampling of collision-free configs via PhysX contact labels), `success_threshold_probe.py` (settled EE error under gravity, which defines what "success" can mean), and `controller_gains_probe.py` (a parallel Kp/Kd sweep, one candidate per env). The first two are validated against cuRobo before use; the third has a cuRobo FK cross-check on its IK solve.
 - **FK validation**, `tests/test_workspace_integration.py` (`run_integration_test`), run before probing unless `--skip-validation` is passed, to catch kinematics regressions from URDF/Isaac Lab drift.
 - **I/O helpers**, `helpers/io.py` (`save_json`, `save_scatter_plot`), which serialize the results and diagnostics.

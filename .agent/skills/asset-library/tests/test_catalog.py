@@ -267,7 +267,11 @@ def scenario_crawl(tmp):
     check("kind articulated", bin_.get("kind") == "articulated", str(bin_.get("kind")))
     check("joint read", joint.get("type") == "revolute" and joint.get("upper") == 1.2
           and joint.get("units") == "deg" and joint.get("body0") == "Geometry/body", str(joint))
-    warnings = " | ".join(bin_.get("warnings", []))
+    warnings = " | ".join(w["message"] for w in bin_.get("warnings", []))
+    codes = {w["code"] for w in bin_.get("warnings", [])}
+    check("warnings carry stable codes",
+          codes == {"joint_maybe_radians", "metadata_mass_mismatch", "impossible_density",
+                    "joint_to_world", "joint_no_bodies"}, str(sorted(codes)))
     check("1.2 deg range flagged as maybe radians", "radians" in warnings, warnings)
     check("metadata mass mismatch flagged", "metadata says 9" in warnings, warnings)
     check("impossible density flagged", "denser than any material" in warnings, warnings)

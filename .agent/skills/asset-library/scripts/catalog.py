@@ -24,7 +24,23 @@ DEFAULT_CATALOG = Path(__file__).resolve().parent.parent / "outputs" / "catalog.
 # Bump when build_catalog.py changes what an entry contains or how a field is
 # derived: entries written by an older version are read again on the next
 # build, so the catalogue never mixes the two.
-CRAWLER_VERSION = 4
+CRAWLER_VERSION = 5
+
+# Every catalogue warning is {"code": one of these, "message": the detail}.
+# Codes are what search and the env builder filter on; messages are for people.
+WARNING_CODES = {
+    "joint_maybe_radians": "a revolute limit so narrow it was probably written in radians",
+    "joint_no_bodies": "a joint connects no bodies, so it does nothing in sim",
+    "joint_to_world": "a joint attaches a body to the world (fixed: it can't move)",
+    "mass_unknown": "some rigid bodies have only a density, so the mass isn't known",
+    "impossible_density": "mass is too high for the object's size: mass or scale is wrong",
+    "metadata_mass_mismatch": "scene mass and SimReady metadata disagree",
+    "metadata_size_mismatch": "measured size and SimReady metadata disagree",
+    "metadata_body_count_mismatch": "rigid-body count and SimReady metadata disagree",
+    "no_geometry": "nothing to measure a bounding box from",
+    "root_transform": "the default prim has its own transform; size is measured without it",
+    "not_z_up": "the stage is not Z-up; Isaac Lab is",
+}
 
 # What an asset is, by how Isaac Lab would have to spawn it -- which decides
 # the task templates that can use it:
@@ -74,7 +90,7 @@ class CatalogEntry:
     profile: str | None           # SimReady validation profile, e.g. Robotics-Prop
     has_textures: bool
     thumbnail: str | None         # relative to the repo root
-    warnings: list                # where the files disagree with themselves or look wrong
+    warnings: list                # {code, message}: where the files disagree with themselves or look wrong
 
 
 def tokens_for(asset_id, labels=None):
