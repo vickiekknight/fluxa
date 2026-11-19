@@ -25,7 +25,6 @@ import re
 import argparse
 from pathlib import Path
 
-from google import genai
 import wandb
 
 _SKILLS_DIR = os.path.dirname(
@@ -33,6 +32,7 @@ _SKILLS_DIR = os.path.dirname(
 )
 sys.path.insert(0, _SKILLS_DIR)
 from common.env import load_env_file
+from common.gemini import DEFAULT_MODEL, make_client
 
 
 # --- Inject DR into template ---
@@ -169,7 +169,7 @@ def main():
     designer_root = Path(cfg['designer_root']).expanduser()
     dr_cfg = cfg.get('dr_eureka', {})
     num_samples = args.num_samples or dr_cfg.get('num_samples', 3)
-    model_name = dr_cfg.get('model', cfg['eureka'].get('model', 'gemini-2.5-flash-lite'))
+    model_name = dr_cfg.get('model', cfg['eureka'].get('model', DEFAULT_MODEL))
 
     # W&B
     wandb.init(
@@ -222,7 +222,7 @@ def main():
             "GEMINI_API_KEY is not set and no .env above this script provided "
             "one. Add it to the repo-root .env (see README) or export it."
         )
-    client = genai.Client(api_key=api_key)
+    client = make_client(api_key)
     task_description = cfg['task_description']
     user_prompt = build_user_prompt(task_description, bounds_dict)
 

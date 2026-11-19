@@ -8,7 +8,12 @@
 # ============================================================
 
 # ── LLM backbone (Gemini) ─────────────────────────────────────
-google-genai>=1.68.0
+# Pinned, not >=: a rebuild that silently pulls a new major version breaks
+# things. The Isaac Sim 5.1 rebuild (2026-11-18) pulled 3.5.0, whose clients
+# default to Gemini's v1 API, where structured JSON output is rejected -- every
+# parse and asset search fell back. All clients now come from
+# .agent/skills/common/gemini.py, which sets v1beta; upgrade deliberately, there.
+google-genai==3.5.0
 #
 # google-genai's own dependencies must be listed explicitly here: the
 # Dockerfile installs this file with --no-deps, so pip skips transitive deps

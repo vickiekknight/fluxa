@@ -19,7 +19,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from google import genai
+# genai itself is unused here since clients come from common.gemini, but the
+# tests patch genai.Client through this module (test_task_sweep.py).
+from google import genai  # noqa: F401
 from google.genai import types
 import wandb
 
@@ -28,6 +30,7 @@ _SKILLS_DIR = os.path.dirname(
 )
 sys.path.insert(0, _SKILLS_DIR)
 from common.env import load_env_file
+from common.gemini import DEFAULT_MODEL, make_client
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from task_config import load_config
@@ -74,9 +77,8 @@ class EurekaManager:
         # The client has no timeout of its own, so a request that never gets an
         # answer blocks forever. Timing out hands it to _generate_candidate's retries.
         timeout_s = self.cfg['eureka'].get('llm_timeout_s', 300)
-        self.client = genai.Client(
-            api_key=api_key, http_options=types.HttpOptions(timeout=int(timeout_s * 1000)))
-        self.model_name = self.cfg['eureka'].get('model', 'gemini-2.5-flash-lite')
+        self.client = make_client(api_key, timeout_s=timeout_s)
+        self.model_name = self.cfg['eureka'].get('model', DEFAULT_MODEL)
         self.run_index = 0
         self.seed = self.cfg['eureka'].get('seed', 42)
         # Eureka samples K i.i.d. candidates per iteration and relies on them
