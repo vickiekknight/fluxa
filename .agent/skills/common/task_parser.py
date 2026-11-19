@@ -22,6 +22,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from common.gemini import DEFAULT_MODEL, make_client
+
 # Support surfaces the pipeline understands. Constrained to an enum rather
 # than a free string so the model normalizes synonyms at the source: run_skill
 # clamps the workspace z-bound on `surface == "table"`, and a free-text field
@@ -36,16 +38,21 @@ ROBOT_REGISTRY = {
     "franka": {
         "urdf_path": None,  # use FRANKA_PANDA_CFG asset config in v1
         "ee_body_name": "panda_hand",
+        # "module:attribute" of the Isaac Lab ArticulationCfg that spawns it
+        # (asset-library's scene preview). A robot-library skill is planned
+        # to take over robot facts like these.
+        "isaaclab_cfg": "isaaclab_assets:FRANKA_PANDA_CFG",
     },
     # add so100 here once you have the URDF set up
 }
 
-# What the *probes* in this skill can currently measure. The parser does not
-# enforce this -- it's exported so callers can gate on it and say why.
+# What workspace-exploration's probes can currently measure; its run_skill.py
+# gates on this. The parser does not enforce it -- it's exported so callers
+# can gate on it and say why.
 SUPPORTED_TASK_TYPES = {"reach"}
 
-# Matches the model reward-designer already uses (cfg/reach.yaml).
-DEFAULT_LLM_MODEL = "gemini-2.5-flash-lite"
+# fluxa's helper model, shared with asset search (common/gemini.py).
+DEFAULT_LLM_MODEL = DEFAULT_MODEL
 
 # Retry before falling back. Gemini returns transient 503s under load, and
 # falling straight back to keyword parsing is expensive: on a description the
@@ -105,15 +112,23 @@ class _LLMTaskParse(BaseModel):
         description="Robot named in the description, lowercase (e.g. 'franka'). "
                     "Null if the description does not name one."
     )
+    # On 2026-11-17, "put it on a shelf" came back with the shelf only as the
+    # surface, so asset search never looked for one. Destinations and fixtures
+    # are objects; `surface` is only what the robot works on.
     objects: list[str] = Field(
         default_factory=list,
-        description="Objects the task manipulates or targets, if any."
+        description="Every physical object the task involves besides the robot: "
+                    "what it manipulates, and any destination or fixture it uses -- "
+                    "something to put an object on or in (a plate, a bin, a shelf) "
+                    "or to open (a drawer, a fridge). Not the table or floor the "
+                    "robot works on; that is `surface`."
     )
     surface: Optional[SurfaceKind] = Field(
         default=None,
-        description="Support surface the task happens on, normalized to one of "
-                    "the allowed values. Map desk/bench/workbench/counter/"
-                    "tabletop to 'table'. Null if no surface is mentioned."
+        description="The surface the robot works on, normalized to one of the "
+                    "allowed values. Map desk/bench/workbench/counter/tabletop to "
+                    "'table'. Not a destination: in 'put the mug on a shelf' the "
+                    "shelf is an object. Null if no work surface is mentioned."
     )
     notes: list[str] = Field(
         default_factory=list,
@@ -201,13 +216,7 @@ def _parse_deterministic(description: str) -> TaskSpec:
 def _parse_with_llm(description: str, model_name: str) -> TaskSpec:
     """Parse via Gemini structured output. Raises on any failure; the caller
     decides whether to fall back."""
-    from google import genai
-
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set")
-
-    client = genai.Client(api_key=api_key)
+    client = make_client()
     prompt = (
         "Extract a structured robotics task specification from the "
         "description below.\n\n"

@@ -30,8 +30,11 @@ import traceback
 
 _SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _SKILL_ROOT)
+# .agent/skills, for common/ -- the parser lives there because it serves the
+# whole pipeline, not just this skill.
+sys.path.insert(0, os.path.dirname(_SKILL_ROOT))
 
-from parser.task_parser import parse_task_description, SUPPORTED_TASK_TYPES
+from common.task_parser import parse_task_description, SUPPORTED_TASK_TYPES
 from helpers.io import save_json, load_json
 
 _RUN_PROBE = os.path.join(_SKILL_ROOT, "scripts", "run_probe.py")

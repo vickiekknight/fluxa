@@ -94,13 +94,16 @@ the right thing (grasp feasibility for lift/stack), not just parser changes.
 
 ```
 workspace-exploration/
-├── parser/           NL → TaskSpec (Gemini structured output + keyword fallback)
 ├── probes/           Sim experiments that discover parameters
 ├── scripts/          run_skill (orchestrator), run_probe (single probe), convergence_analysis
 ├── helpers/          Shared JSON I/O + matplotlib plotting
 ├── tests/            Unit tests and CuRobo cross-validation
 └── outputs/          Generated artifacts (configs, diagnostics)
 ```
+
+The task parser (NL → TaskSpec, Gemini structured output + keyword
+fallback) is shared by the whole pipeline, so it lives in
+`.agent/skills/common/task_parser.py`, with its test in `common/tests/`.
 
 Flow: `run_skill.py` parses → gates → runs `run_probe.py` three times
 (gravity-off pass, then the two gravity-on passes) → reports which sections

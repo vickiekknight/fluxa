@@ -1,7 +1,7 @@
 """Task-parser smoke test. Exercises both backends without Isaac Sim.
 
 Run inside the container:
-    /isaac-sim/python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/tests/test_task_parser.py
+    /isaac-sim/python.sh /isaac-sim/fluxa/.agent/skills/common/tests/test_task_parser.py
 
 The deterministic half needs no API key and no google-genai; the Gemini half
 is skipped (with a printed reason) if GEMINI_API_KEY is unset or the import
@@ -10,9 +10,10 @@ fails, which is the same fallback path run_skill.py takes.
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# .agent/skills, so `common` imports as a package.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from parser.task_parser import (
+from common.task_parser import (
     ROBOT_REGISTRY,
     SUPPORTED_TASK_TYPES,
     parse_task_description,
