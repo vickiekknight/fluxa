@@ -3,15 +3,21 @@
 Exposes `run_integration_test(scene, robot, ...)` for callers that already
 have an initialized Isaac Lab scene with a Franka.
 """
+import sys
+from pathlib import Path
 import torch
 
 from curobo.cuda_robot_model.cuda_robot_model import CudaRobotModel
 from curobo.types.base import TensorDeviceType
 from curobo.types.robot import RobotConfig
-from curobo.util_file import get_robot_path, join_path, load_yaml
+
+_ROBOT_LIB_SCRIPTS = Path(__file__).resolve().parents[2] / "robot-library" / "scripts"
+if str(_ROBOT_LIB_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_ROBOT_LIB_SCRIPTS))
+from curobo_cfg import load_curobo_robot_dict  # noqa: E402
 
 def run_integration_test(scene, robot, n_configs: int = 50, seed: int = 0,
-                         atol: float = 2e-3) -> dict:
+                         atol: float = 2e-3, robot_name: str = "franka") -> dict:
     """Compare Isaac Lab FK against CuRobo on `n_configs` random configs.
 
     Samples uniform joint configs within URDF limits (same distribution as
@@ -35,7 +41,7 @@ def run_integration_test(scene, robot, n_configs: int = 50, seed: int = 0,
 
     # --- 1. CuRobo kinematics ---
     tensor_args = TensorDeviceType()
-    robot_yaml = load_yaml(join_path(get_robot_path(), "franka.yml"))["robot_cfg"]
+    robot_yaml = load_curobo_robot_dict(robot_name)["robot_cfg"]
     robot_cfg = RobotConfig.from_dict(robot_yaml, tensor_args)
     kin_model = CudaRobotModel(robot_cfg.kinematics)
     curobo_joint_names = kin_model.joint_names

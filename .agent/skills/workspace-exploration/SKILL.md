@@ -10,16 +10,27 @@ what it measures to `outputs/discovered_config.json`, which downstream skills
 (`manipulation-tasks`, `reward-designer`) consume.
 
 ## Scope
-- Task types: **reach** (the parser understands others; the probes don't — see
-  Capability gate)
-- Robots: **franka** (via Isaac Lab's built-in asset config)
-- Probes: all four are implemented and orchestrated
-  - `workspace_probe` — reachable EE region via batched random-config FK
-  - `joint_limits_probe` — self-collision-free configs (Sobol + PhysX contacts)
-  - `success_threshold_probe` — how close the EE actually settles to a target
-    under gravity, i.e. what "success" can mean for this robot
-  - `controller_gains_probe` — PD gains (Kp/Kd) that settle a step command
-    smoothly
+- Task types: **any manipulation family** (`reach`, `lift`, `pick_place`, `push`,
+  `stack`, `open`, `insert`, etc. — non-manipulation tasks like locomotion still
+  exit `2` at the capability gate).
+- Robots: **any two-finger robot in `robot-library`** (`franka`, `seeed_rebot_devarm`,
+  `robotstudio_so101`, `franka_emika_panda_fr3_franka_hand`, `ur5e`, `ur10`,
+  `fanuc_m710id`, `fr3__robotiq_2f85`, or any newly added asset).
+- Probes: all five are robot-agnostic, orchestrated, and cached per robot under
+  `robot-library/outputs/cache/<robot_id>/probes/`
+  - `joint_limits_probe` — self-collision-free arm configs (Sobol over arm joints
+    only, holding gripper/4-bar joints at rest + PhysX `ContactSensor`)
+  - `workspace_probe` — self-collision-free 3D `VoxelReachabilityMap` (`reachable`
+    + `reachable_from_above` using `RobotSpec.approach_axis_ee`, radial nominal
+    vs. beyond-nominal shell, and AABB fill ratio)
+  - `controller_gains_probe` — PD gains `(Kp, Kd)` and feasible `(Kp, Kd)` envelope
+  - `success_threshold_probe` — settled EE accuracy under gravity in world-aligned
+    robot-origin frame (works on rotated-base arms like UR5e), plus outer-shell
+    and beyond-reach clamp stability checks
+  - `dr_bounds_probe` — live PhysX sweeps (action latency via `PerEnvActionDelayBuffer`,
+    EE payload mass, joint friction & armature) combined with feasible gains,
+    reachability, gripper opening, and threshold into `dr_outer_fence` bounds for
+    `reward-designer`
 
 ## How to invoke
 

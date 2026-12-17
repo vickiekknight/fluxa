@@ -14,14 +14,20 @@ downstream is a Phase B (dynamics/control) issue, not Phase A.
 Exposes `run_success_threshold_validation(sim, scene, robot, workspace_points, ...)`
 for callers with an already-initialized Isaac Lab scene with a Franka.
 """
+import sys
+from pathlib import Path
 import torch
 
 from curobo.cuda_robot_model.cuda_robot_model import CudaRobotModel
 from curobo.types.base import TensorDeviceType
 from curobo.types.robot import RobotConfig
-from curobo.util_file import get_robot_path, join_path, load_yaml
 
 from probes.success_threshold_probe import solve_kinematic_ik
+
+_ROBOT_LIB_SCRIPTS = Path(__file__).resolve().parents[2] / "robot-library" / "scripts"
+if str(_ROBOT_LIB_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_ROBOT_LIB_SCRIPTS))
+from curobo_cfg import load_curobo_robot_dict  # noqa: E402
 
 
 def run_success_threshold_validation(sim, scene, robot, workspace_points, *,
@@ -29,7 +35,8 @@ def run_success_threshold_validation(sim, scene, robot, workspace_points, *,
                                      ee_body_name: str = "panda_hand",
                                      arm_joint_expr: str = "panda_joint.*",
                                      n_ik_iters: int = 30,
-                                     atol: float = 5e-3) -> dict:
+                                     atol: float = 5e-3,
+                                     robot_name: str = "franka") -> dict:
     """Cross-check success_threshold_probe's Phase A DLS solve against CuRobo.
 
     Samples `n_configs` targets from `workspace_points` (same distribution
@@ -68,7 +75,7 @@ def run_success_threshold_validation(sim, scene, robot, workspace_points, *,
 
     # --- 1. CuRobo kinematics (same setup as test_workspace_integration.py) ---
     tensor_args = TensorDeviceType()
-    robot_yaml = load_yaml(join_path(get_robot_path(), "franka.yml"))["robot_cfg"]
+    robot_yaml = load_curobo_robot_dict(robot_name)["robot_cfg"]
     robot_cfg = RobotConfig.from_dict(robot_yaml, tensor_args)
     kin_model = CudaRobotModel(robot_cfg.kinematics)
     curobo_joint_names = kin_model.joint_names

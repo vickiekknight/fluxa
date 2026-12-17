@@ -21,39 +21,23 @@ error, not a structural blind spot.
 Like the FK test, we vary only the 7 arm joints (CuRobo's franka.yml is 7-DOF)
 and leave the fingers at their default position.
 """
+import sys
+from pathlib import Path
 import torch
 
-from curobo.util_file import get_robot_configs_path, join_path, load_yaml
 from curobo.wrap.model.robot_world import RobotWorld, RobotWorldConfig
 from probes.joint_limits_probe import sample_configs_sobol, PhysxSelfCollisionLabeler
 
-
-# Relaxed self-collision ignore matrix: keep ONLY joint-connected / rigid pairs
-# excluded (these are what PhysX also auto-excludes). Everything else -- notably
-# link5/link6 vs hand & fingers, plus arm pairs (0,2),(1,3),(1,4),(2,4),(3,6),
-# (4,6),(4,7),(5,7) -- is now CHECKED, matching PhysX's pair set.
-_RELAXED_SELF_COLLISION_IGNORE = {
-    "panda_link0": ["panda_link1"],
-    "panda_link1": ["panda_link2"],
-    "panda_link2": ["panda_link3"],
-    "panda_link3": ["panda_link4"],
-    "panda_link4": ["panda_link5", "panda_link8"],
-    "panda_link5": ["panda_link6"],
-    "panda_link6": ["panda_link7"],
-    "panda_link7": ["panda_hand", "panda_leftfinger", "panda_rightfinger", "attached_object"],
-    "panda_hand": ["panda_leftfinger", "panda_rightfinger", "attached_object"],
-    "panda_leftfinger": ["panda_rightfinger", "attached_object"],
-    "panda_rightfinger": ["attached_object"],
-}
+_ROBOT_LIB_SCRIPTS = Path(__file__).resolve().parents[2] / "robot-library" / "scripts"
+if str(_ROBOT_LIB_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_ROBOT_LIB_SCRIPTS))
+from curobo_cfg import load_curobo_robot_dict  # noqa: E402
 
 
-def _make_robot_dict():
-    """Stock franka.yml as a dict, with self_collision_ignore relaxed to only
-    joint-connected / rigid pairs. Installed franka.yml is left untouched."""
-    robot_dict = load_yaml(join_path(get_robot_configs_path(), "franka.yml"))
-    robot_dict["robot_cfg"]["kinematics"]["self_collision_ignore"] = \
-        _RELAXED_SELF_COLLISION_IGNORE
-    return robot_dict
+def _make_robot_dict(robot_name: str = "franka"):
+    """Load cuRobo dict for `robot_name` with `self_collision_ignore` relaxed
+    to only 1-hop joint-connected / welded / filtered pairs (PhysX parity)."""
+    return load_curobo_robot_dict(robot_name, relax_self_collision=True)
 
 
 def _build_robot_world(robot_dict, activation_distance=0.0):
@@ -134,11 +118,12 @@ def _curobo_self_collision_mask(robot_world, arm_configs, threshold=0.0):
 
 
 def run_jointlimits_validation(sim, scene, robot, n: int = 512, seed: int = 42,
-                               min_recall: float = 0.95) -> dict:
+                               min_recall: float = 0.95,
+                               robot_name: str = "franka") -> dict:
     print("\n=== Joint-Limits Validation (PhysX vs CuRobo self-collision) ===")
 
     # --- 1. CuRobo: RobotWorld with relaxed ignore list (parity with PhysX pairs) ---
-    robot_dict = _make_robot_dict()
+    robot_dict = _make_robot_dict(robot_name)
     robot_world = _build_robot_world(robot_dict, activation_distance=0.0)
     curobo_joint_names = robot_world.kinematics.joint_names
 
