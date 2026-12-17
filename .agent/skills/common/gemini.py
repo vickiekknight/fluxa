@@ -1,9 +1,12 @@
 """One place that creates Gemini clients, so the API version and fluxa's
-default model live together.
+role-based model assignments live together.
 
-    from common.gemini import DEFAULT_MODEL, make_client
+    from common.gemini import (
+        CODE_MODEL, DEFAULT_MODEL, INTAKE_MODEL, REFEREE_MODEL, VIDEO_GRADER_MODEL,
+        make_client,
+    )
     client = make_client()                    # or make_client(api_key, timeout_s=300)
-    client.models.generate_content(model=DEFAULT_MODEL, ...)
+    client.models.generate_content(model=INTAKE_MODEL, ...)
 
 Every client uses the Gemini API's v1beta. google-genai 3.x defaults to v1,
 which rejects structured JSON output ("JSON mode is not enabled for api
@@ -18,9 +21,27 @@ neither the package nor an API key.
 import os
 
 API_VERSION = "v1beta"
-# fluxa's helper model: the task parser and asset search. reward-designer
-# names its own in cfg/*.yaml (eureka.model), which falls back to this.
-DEFAULT_MODEL = "gemini-3.8-flash"
+
+# Modality / role split across the pipeline (Setup B):
+#   - INTAKE_MODEL: fast structured lookup & request parsing (task_parser,
+#     asset-library word expansion and asset picking).
+#   - CODE_MODEL: code & spec authoring (env-builder, reward-designer reward/DR
+#     code synthesis, and compute-matched Eureka / DrEureka / RDA baselines).
+#   - VIDEO_GRADER_MODEL: embodied spatial perception & rollout video grading
+#     (reward-designer subtask split and Step 7 rollout grading).
+#   - REFEREE_MODEL: locked independent VLM judge on held-out test set H
+#     (reward-designer Step 18, distinct from VIDEO_GRADER_MODEL to avoid
+#     self-preference bias).
+INTAKE_MODEL = "gemini-4-hydrogen"
+CODE_MODEL = "gemini-4-neon"
+VIDEO_GRADER_MODEL = "gemini-robotics-er-2-preview"
+REFEREE_MODEL = "gemini-4-carbon"
+
+# Backwards-compatible default for current helper callers (task_parser and
+# asset-library search). reward-designer currently pins its own model in
+# cfg/*.yaml until the RDA + DR rewrite switches it to CODE_MODEL /
+# VIDEO_GRADER_MODEL / REFEREE_MODEL above.
+DEFAULT_MODEL = INTAKE_MODEL
 
 
 def make_client(api_key=None, timeout_s=None):
