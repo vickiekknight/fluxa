@@ -21,10 +21,11 @@ docker login nvcr.io -u '$oauthtoken' -p <YOUR_NGC_API_KEY>
 4. Get a Gemini API key, used for reward function generation: https://ai.google.dev/gemini-api/docs/get-started
 
 
-5. Create a `.env` file in the project root with your Gemini API key:
+5. Create a `.env` file in the project root with your Gemini API key (and optionally a Hugging Face read token `HF_TOKEN` to avoid anonymous rate limits when downloading SimReady assets):
 
 ```
 echo "GEMINI_API_KEY=<your-key-here>" > .env
+echo "HF_TOKEN=<your-hf-token-here>" >> .env
 
 ```
 
@@ -61,84 +62,107 @@ docker compose down
 ```
 
 # Usage
+### asset-library
+This skill downloads simulation-ready OpenUSD object assets (`nvidia/simready-assets` on Hugging Face), catalogues their authored physics and geometry facts without launching a simulator, searches and probes candidate objects in Isaac Sim, and renders headless scene previews from natural-language prompts.
+
+```bash
+# 1. Download SimReady USD assets into assets/simready/
+./python.sh /isaac-sim/fluxa/.agent/skills/asset-library/scripts/download_assets.py
+
+# 2. Build outputs/catalog.jsonl from downloaded USD stages
+./python.sh /isaac-sim/fluxa/.agent/skills/asset-library/scripts/build_catalog.py
+
+# 3. Search assets (or pass --request "<NL task>" to parse & search every named object)
+./python.sh /isaac-sim/fluxa/.agent/skills/asset-library/scripts/search_assets.py "coffee mug" --kind rigid --max-mass 3
+
+# 4. Probe rigid assets in Isaac Sim (writes outputs/asset_specs/<asset_id>.json)
+./python.sh /isaac-sim/fluxa/.agent/skills/asset-library/scripts/asset_probe.py dishware_mug_a01
+
+# 5. Render a pre-training scene preview report (stills + HTML summary)
+./python.sh /isaac-sim/fluxa/.agent/skills/asset-library/scripts/preview_scene.py "train the franka to lift a coffee mug next to a hammer"
+```
+
+### robot-library
+This skill downloads robot descriptions (`newton-assets`), auto-converts URDF/MJCF robots to OpenUSD, classifies skeleton morphologies directly from the 3D USD joint graph (with zero per-robot hardcoding), auto-attaches standalone two-finger grippers onto bare arms, generates on-demand cuRobo URDF + collision-sphere configs, and caches per-robot probe results.
+
+```bash
+# 1. Download pinned robot assets into assets/newton/
+./python.sh /isaac-sim/fluxa/.agent/skills/robot-library/scripts/download_robots.py
+
+# 2. Convert URDF-only / actuated MJCF-only robots to OpenUSD
+./python.sh /isaac-sim/fluxa/.agent/skills/robot-library/scripts/convert_robots.py
+
+# 3. Classify morphologies, compose bare-arm + two-finger gripper USDs, and write outputs/robots.jsonl
+./python.sh /isaac-sim/fluxa/.agent/skills/robot-library/scripts/build_robots.py
+
+# 4. List ready manipulation robots (add --all-assets to include skipped quadrupeds/humanoids/hands)
+./python.sh /isaac-sim/fluxa/.agent/skills/robot-library/scripts/list_robots.py --all-assets
+
+# 5. Generate/verify cached cuRobo URDF + 3D collision-sphere configs for all catalogued robots
+PYTHONPATH=/opt/usd-core ./python.sh /isaac-sim/fluxa/.agent/skills/robot-library/scripts/curobo_cfg.py --all
+
+# 6. Run and cache robot-only probes under outputs/cache/<robot_id>/probes/
+./python.sh /isaac-sim/fluxa/.agent/skills/robot-library/scripts/robot_probes.py --robot ur5e
+```
+
+### task-library
+This skill scans the tasks Isaac Lab ships — both manager-based task families (`templates.jsonl`), every MDP building block term (`terms.jsonl`), and `DirectRLEnv` / `DirectMARLEnv` classes (`direct.jsonl`) — into structured JSONL catalogues so downstream environment synthesis can learn how tasks are laid out and rewarded from real code examples rather than rigid templates.
+
+```bash
+# Scan registered Isaac Lab tasks, templates, direct envs, and MDP terms
+./python.sh /isaac-sim/fluxa/.agent/skills/task-library/scripts/scan_tasks.py
+
+# List trainable RSL-RL tasks by family
+./python.sh /isaac-sim/fluxa/.agent/skills/task-library/scripts/list_tasks.py
+```
+
 ### workspace-exploration
-This skill explores the reachable workspace of the robot to identify safe and valid regions for manipulation. It uses a series of probes to validate different aspects of the workspace, such as:
-1. `workspace_probe.py`: where can the arm actually reach
-2. `joint_limits_probe.py`: what are the valid joint configs
-3. `success_threshold_probe.py`: how close does the gripper need to be to count as success
-4. `controller_gains_probe.py`: find the kp and kd of what would make the arm move smoothly
+This skill characterizes any two-finger robot in `robot-library` for manipulation tasks (`reach`, `lift`, `pick_place`, `push`, `stack`, `open`, `insert`, etc.) using five robot-agnostic simulation probes:
+1. `joint_limits_probe.py`: self-collision-free arm configurations (Sobol sampling over arm joints + PhysX `ContactSensor`)
+2. `workspace_probe.py`: self-collision-free 3D `VoxelReachabilityMap` (`reachable` + `reachable_from_above`, nominal vs. beyond-nominal reach shell, and AABB fill ratio)
+3. `controller_gains_probe.py`: parallel PD gain `(Kp, Kd)` sweep and feasible stability envelope under gravity
+4. `success_threshold_probe.py`: settled end-effector accuracy under gravity in a world-aligned robot-origin frame, plus outer-shell and beyond-reach clamp stability checks
+5. `dr_bounds_probe.py`: live PhysX sweeps (action latency via `PerEnvActionDelayBuffer`, EE payload mass, joint friction, and joint armature) combined into `dr_outer_fence` bounds for domain randomization
 
 #### Running the full skill
-`run_skill.py` is the main entry point. It takes a natural-language task description and runs the workspace-exploration pipeline end to end: parsing the prompt into a task spec, checking the task is one the probes can characterize, then sequencing the probe passes and writing a `discovered_config.json` that downstream stages consume. It runs no simulation itself — each pass is a `run_probe.py` subprocess (see the note below).
+`run_skill.py` takes a natural-language task description (or `--robot <id>`), resolves the robot through `robot-library`, ensures all five robot probes are computed and cached under `robot-library/outputs/cache/<robot_id>/probes/`, applies task-level constraints (e.g., `"on a table"` clamps workspace `z_min >= 0.0`), and writes `outputs/discovered_config.json`.
 
-```
-./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_skill.py "train the franka to reach random targets on a table"
+```bash
+./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_skill.py "train the ur5e to lift a mug on a table"
+# or directly by robot ID / token:
+./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_skill.py --robot seeed_rebot_devarm
 ```
 
 Optional flags:
-- `--num_envs` — parallel envs (default `1000`)
-- `--n_samples` — configs to sample per probe (default `2000`)
+- `--robot` — explicit robot ID or query token in `robot-library` (bypasses NL robot parsing)
+- `--force` — re-run all robot probes even when a valid per-robot cache exists
+- `--num_envs` — parallel envs (default `512`)
+- `--n_samples` — configs to sample in Pass 1 (default `4000`)
+- `--n_targets` — targets for the success-threshold probe (default `512`)
+- `--voxel-size` — voxel edge length in meters (auto-scaled from reach by default)
 - `--seed` — RNG seed (default `42`)
-- `--skip-validation` — skip the cuRobo FK check that runs before probing (default: validation runs)
+- `--skip-validation` — skip the cuRobo FK check in Pass 1
 - `--n_validate` — configs used for FK validation (default `50`)
+- `--no-llm-parser` — force deterministic keyword parsing instead of Gemini
 
-Constraints are read from the prompt: for example, "on a table" clamps the workspace's lower z bound to the table height. This runs the workspace and joint-limits probes (gravity off) and writes:
-- `outputs/task_spec.json` — the parsed task specification
-- `outputs/discovered_config.json` — workspace bounds + joint-limits summary (the main artifact downstream stages consume)
-- `outputs/diagnostics/safe_configs.npy` — collision-free joint configs, referenced by `discovered_config.json` via `safe_config_path`
-- `outputs/diagnostics/workspace_scatter.png` — scatter plot of the reachable workspace
-
-> Note: v1 supports `franka` + `reach` only. `run_skill.py` orchestrates all four probes — it parses the description, gates on whether the probes can characterize that task type, then runs `run_probe.py` as three subprocesses: workspace + joint-limits (gravity off), controller-gains, then success-threshold (both gravity on). They have to be separate processes because gravity is fixed per `SimulationContext` and the probes disagree about it; each merges only its own section into `discovered_config.json`. Controller-gains runs before success-threshold because success-threshold applies the gains it discovers. An unsupported task type (e.g. "stack the blocks") reports what it parsed and exits 2 without spawning a sim.
+> Note: Because gravity is fixed per `SimulationContext`, `robot_probes.ensure_robot_probes()` sequences `run_probe.py` across three headless subprocess passes on a cache miss: Pass 1 (gravity off: joint-limits + 3D workspace voxel map), Pass 2 (gravity on: controller-gains sweep), and Pass 3 (gravity on: success-threshold + live PhysX DR outer-fence sweeps, using Pass 2's discovered gains). Non-manipulation prompts (e.g., locomotion) report what was parsed and exit `2` without launching a simulator.
 
 #### Debugging individual probes
-Each probe can also be tested independently with `run_probe.py` using hardcoded args to debug. Note that the workspace probe always runs (the success-threshold probe reuses its point cloud), and the gravity state determines which of the remaining probes runs with it: gravity-off (the default) runs joint-limits, while `--success-threshold` flips gravity on and runs the success-threshold probe instead.
+Each pass can also be run directly with `run_probe.py`:
 
-#### 1. Workspace probe
-Always runs. The plain invocation runs the workspace probe (gravity off):
+```bash
+# Pass 1 (gravity off): joint-limits + workspace voxel map (+ optional cuRobo FK/collision checks)
+./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py \
+  --robot franka --write-config --validate-fk --validate-collision
 
+# Pass 2 (gravity on): controller-gains sweep
+./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py \
+  --robot franka --controller-gains
+
+# Pass 3 (gravity on): success-threshold + DR outer-fence sweeps
+./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py \
+  --robot franka --success-threshold --n_targets 512 --dr-bounds
 ```
-./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py
-```
-
-Optional flags:
-- `--num_envs` — parallel envs (default `1000`)
-- `--n_samples` — configs to sample (default `2000`)
-- `--seed` — RNG seed (default `42`)
-- `--validate-fk` — validate FK against cuRobo before probing
-- `--n_validate` — configs used for validation (default `50`)
-
-```
-./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py --n_samples 10000 --validate-fk
-```
-
-#### 2. Joint-limits probe
-Runs automatically alongside the workspace probe whenever gravity is off (the default), so the plain command above already runs it. To also validate against cuRobo's self-collision API:
-
-```
-./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py --validate-collision
-```
-
-Uses the shared `--n_samples`, `--seed`, and `--n_validate` flags.
-
-#### 3. Success-threshold probe
-Requires gravity ON, so `--success-threshold` flips gravity on and skips the joint-limits probe:
-
-```
-./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py --success-threshold
-```
-
-Optional flags:
-- `--n_targets` — targets to measure, padded to a multiple of `num_envs` (default `500`)
-- `--st_n_steps` — oracle rollout horizon (default `200`)
-- `--st_statistic` — error percentile used as the threshold (default `p90`)
-- `--gravity_z` — override gravity z (default `-9.81` under `--success-threshold`)
-
-```
-./python.sh /isaac-sim/fluxa/.agent/skills/workspace-exploration/scripts/run_probe.py --success-threshold --n_targets 1000 --st_n_steps 250
-```
-
-#### 4. Controller-gains probe
-Not yet implemented.
 
 
 ### manipulation-tasks
@@ -273,36 +297,53 @@ This skill is not yet reconciled with the rest of the pipeline. The following ar
 5. **Does not consume `discovered_config.json`.** As noted above, the intended integration is for reward-designer to pick up workspace bounds and the success-threshold from workspace-exploration's `discovered_config.json` (replacing the hardcoded RAPP `success_threshold: 0.05`). That wiring does not exist yet.
 
 # Code Structure
-FLUXA is organized as three Agent Skills under `.agent/skills/`, plus a small shared package and the Docker/stream entry points at the repo root. Each skill produces artifacts that the next one consumes. Below is explained how the components interact, using `franka-reach` as the running example. Note that the pipeline is mid-integration: workspace-exploration and reward-designer are currently separate islands that both feed `manipulation-tasks`, and the intended `discovered_config.json` → reward-designer link does not exist yet (see [reward-designer Known issues](#known-issues--what-needs-work)).
+FLUXA is organized as six Agent Skills under `.agent/skills/`, plus a shared `common/` package and the Docker/stream entry points at the repo root. Three library skills (`asset-library`, `robot-library`, `task-library`) catalogue SimReady objects, arbitrary two-finger robot embodiments, and Isaac Lab task/MDP examples; `workspace-exploration` probes and caches each robot's physical envelope and DR outer fences; and `manipulation-tasks` + `reward-designer` run and optimize policies (note: `reward-designer` is not yet wired to `discovered_config.json`; see [reward-designer Known issues](#known-issues--what-needs-work)).
  
 ```
 fluxa/
-├── Dockerfile                    # Isaac Sim 5.1 + Isaac Lab + cuRobo + Fluxa deps
-├── docker-compose.yml            # build/run, GPU reservations, repo mount, GEMINI_API_KEY
+├── Dockerfile                    # Isaac Sim 5.1 + Isaac Lab + cuRobo + usd-core + Fluxa deps
+├── docker-compose.yml            # build/run, GPU reservations, repo mount, GEMINI_API_KEY / HF_TOKEN
 ├── requirements.txt              # Fluxa Python deps (installed into Isaac Sim's python)
-├── .env.example                  # template for the GEMINI_API_KEY .env file
 ├── start_isaacsim_stream.py      # launches the streaming Isaac Sim + command server (port 8765)
 └── .agent/skills/
     ├── common/
-    │   └── schemas.py            # Pydantic schemas shared across skills (DiscoveredConfig, ...)
-    ├── workspace-exploration/
-    ├── manipulation-tasks/
-    └── reward-designer/
+    │   ├── env.py                # .env loader for standalone scripts
+    │   ├── gemini.py             # Gemini v1beta client factory + role-based model constants
+    │   ├── jsonl.py              # atomic JSONL catalogue reader/writer
+    │   ├── schemas.py            # Pydantic contracts across skills (DiscoveredConfig, OuterFenceDRBounds, ...)
+    │   └── task_parser.py        # NL -> TaskSpec parser backed dynamically by robot-library
+    ├── asset-library/            # SimReady USD asset download, catalogue, search, physics probe, scene preview
+    ├── robot-library/            # URDF/MJCF->USD robot pipeline, gripper composition, cuRobo config & DR helpers
+    ├── task-library/             # Isaac Lab manager-based & direct task / MDP term catalogue
+    ├── workspace-exploration/    # robot-agnostic 3D voxel reachability, joint-limit, gain, threshold & DR probes
+    ├── manipulation-tasks/       # streaming task runner consuming discovered_config.json, rewards, and DR
+    └── reward-designer/          # iterative LLM reward & DR optimization pipeline
 ```
  
 ## Shared: `.agent/skills/common/`
-`common/schemas.py` defines the Pydantic models that form the contract between skills — most importantly `DiscoveredConfig` (with nested `RobotConfig`, `ProbeResults`, `WorkspaceProbeResult`, `JointLimitsProbeResult`). workspace-exploration writes these; manipulation-tasks reads them back. Keeping the schema in one place is what lets the two skills stay decoupled but interoperable.
+- `schemas.py` defines the Pydantic models shared across skills — `DiscoveredConfig` (`RobotConfig`, `ProbeResults`, `WorkspaceProbeResult` with 3D voxel reachability metrics, `JointLimitsProbeResult`, `ControllerGainsProbeResult`, `SuccessThresholdProbeResult`, and `OuterFenceDRBounds`).
+- `gemini.py` centralizes `google-genai` `v1beta` client construction and role-based Gemini 4 model assignments (`INTAKE_MODEL`, `CODE_MODEL`, `VIDEO_GRADER_MODEL`, `REFEREE_MODEL`).
+- `task_parser.py` parses natural-language requests into a `TaskSpec` via Gemini structured output (with deterministic fallback), resolving any catalogued robot dynamically through `robot-library`.
+- `jsonl.py` and `env.py` provide atomic JSONL catalogue I/O and `.env` loading.
+
+## asset-library
+Downloads NVIDIA SimReady OpenUSD assets (`scripts/download_assets.py`), extracts static physics/geometry facts and reference bounding boxes (`scripts/usd_facts.py`, `scripts/build_catalog.py`), ranks and pools train/holdout assets for a query (`scripts/search_assets.py`), probes rigid-body simulation stability and convexity in Isaac Sim (`scripts/asset_probe.py`), and renders multi-angle pre-training scene previews (`scripts/preview_scene.py`).
+
+## robot-library
+Downloads robot descriptions (`scripts/download_robots.py`), converts URDF/MJCF assets to OpenUSD (`scripts/convert_robots.py`), sanitizes PhysX articulations (`scripts/physx_sanitize.py`), extracts morphology, joints, actuator drives, and jaw apertures directly from the 3D USD graph (`scripts/usd_robot_facts.py`), auto-attaches standalone two-finger grippers onto bare arms (`scripts/attach_gripper.py`, `scripts/build_robots.py`), generates on-demand cuRobo URDF + 3D collision-sphere configs (`scripts/curobo_cfg.py`), provides per-environment PD gain / action-delay DR helpers (`scripts/robot_dr.py`), and caches per-robot probe artifacts (`scripts/robot_probes.py`).
+
+## task-library
+Scans registered Isaac Lab environments inside headless Isaac Sim (`scripts/scan_tasks.py`) to produce worked reference catalogues: manager-based task templates with robot-/support-relative layouts and entity bounds (`scripts/extract.py`), reusable MDP building-block functions/classes/configs (`scripts/term_library.py`), and `DirectRLEnv` / `DirectMARLEnv` task breakdowns (`scripts/direct_tasks.py`).
  
 ## workspace-exploration
-This skill discovers the reachable workspace and safe joint configs for a robot and writes them to `discovered_config.json`.
+Characterizes any catalogued two-finger robot and writes `outputs/discovered_config.json`.
  
-`scripts/run_skill.py` is the top-level entry point (NL description → `discovered_config.json`). It uses:
-- **A task parser**, `.agent/skills/common/task_parser.py` (`parse_task_description`), shared by the whole pipeline, which turns the natural-language prompt into a `task_spec` (task type, robot name, EE body name, objects, constraints). It uses Gemini structured output, falling back to keyword matching when no API key is set or the call fails. It emits an *open* `task_type` — deciding whether a task is supported is the caller's job, not the parser's.
-- **The probes**, in `probes/`: `workspace_probe.py` (Monte-Carlo FK sampling of the reachable envelope), `joint_limits_probe.py` (rejection sampling of collision-free configs via PhysX contact labels), `success_threshold_probe.py` (settled EE error under gravity, which defines what "success" can mean), and `controller_gains_probe.py` (a parallel Kp/Kd sweep, one candidate per env). The first two are validated against cuRobo before use; the third has a cuRobo FK cross-check on its IK solve.
-- **FK validation**, `tests/test_workspace_integration.py` (`run_integration_test`), run before probing unless `--skip-validation` is passed, to catch kinematics regressions from URDF/Isaac Lab drift.
-- **I/O helpers**, `helpers/io.py` (`save_json`, `save_scatter_plot`), which serialize the results and diagnostics.
-- **The shared schema**, `common/schemas.py`, to assemble and validate the final `DiscoveredConfig` before writing `outputs/discovered_config.json` (plus `outputs/task_spec.json`, `outputs/diagnostics/safe_configs.npy`, and a workspace scatter plot).
-`scripts/run_probe.py` runs individual probes, both as a debug entry point and as the worker `run_skill.py` drives for each pass. All four probes write their own section of `discovered_config.json`; `--write-config` gates the workspace/joint-limits sections so standalone debug runs don't touch the artifact, while `--success-threshold` and `--controller-gains` always record theirs. `scripts/convergence_analysis.py` and the `tests/` unit/validation scripts support probe development.
+`scripts/run_skill.py` is the top-level entry point (NL description or `--robot` → `discovered_config.json`). It uses:
+- **The shared task parser**, `.agent/skills/common/task_parser.py` (`parse_task_description`), and **`robot-library`'s probe cache**, `robot_probes.ensure_robot_probes()`, so each robot is probed once and reused across tasks.
+- **Five robot-agnostic probes**, in `probes/`: `joint_limits_probe.py` (Sobol arm-joint sampling + PhysX self-collision filtering), `workspace_probe.py` (self-collision-free 3D `VoxelReachabilityMap` with top-down approach labeling and nominal/outer reach shells), `controller_gains_probe.py` (parallel Kp/Kd step-response sweep and feasible envelope), `success_threshold_probe.py` (settled EE tracking accuracy under gravity in world-aligned robot-origin frame + beyond-reach stability checks), and `dr_bounds_probe.py` (live PhysX sweeps for action delay, payload mass, joint friction, and armature assembled into `OuterFenceDRBounds`).
+- **Automatic cuRobo cross-validation**, backed by `robot-library/scripts/curobo_cfg.py` (`tests/test_workspace_integration.py`, `tests/test_jointlimits_validation.py`, `tests/test_success_threshold_validation.py`), to verify FK, self-collision, and IK consistency on any robot without hand-authored cuRobo configs.
+- **The shared schema**, `common/schemas.py`, to validate `DiscoveredConfig` before writing `outputs/discovered_config.json`.
+`scripts/run_probe.py` runs individual probe passes both as a standalone debug CLI and as the subprocess worker driven by `robot_probes.py`.
  
 ## manipulation-tasks
 This skill runs an Isaac Lab manipulation task, consuming the artifacts from the other two skills. It is the point where the pipeline currently converges.
@@ -339,16 +380,11 @@ This skill generates an optimized reward function and DR config via a four-stage
 The final `outputs/reward_fn.py` and `outputs/dr_candidates/dr_config_*.py` are the artifacts intended for `manipulation-tasks` (via `reach_task.py`'s `--reward-file` / `--dr-config-file`).
 
 # Notes
-This project is currently ongoing. 
+This project is currently ongoing.
 
-What's left for the initial basic pipeline:
+What's left for the full end-to-end pipeline:
 
-- The reward-designer skill is still in progress, so the results are not where we would like yet. The Erueka and DrEureka algorithms need to be updated to match their paper implementations in Isaac Lab. The scripts also need to take in the discovered outputs from workspace exploration.
-- The `manipulation-tasks` and `reward-designer` SKILL.md files need to be updated to include the latest changes in those skills (workspace-exploration's is current).
-- In the workspace-exploration skill, Joint Limit Probe validation test needs to be updated to pass a p70 threshold instead of p95.
-- In the workspace-exploration skill, ~5% of success-threshold targets never converge. A 6x increase in controller stiffness left the worst-case error essentially unchanged, so this is not a controller-authority problem — root cause unknown.
-- The controller-gains probe has no CuRobo cross-validation. It's pure joint-space (no FK to compare against, unlike the other probes) and CuRobo's franka config exposes only a scalar `max_acceleration`, so a meaningful independent check still needs designing.
-- The LLM task parser uses Gemini. Whether to move it (and the reward-designer's Eureka loops) to another provider is an open decision.
-
-Next steps:
-- Add more complex manipulation tasks in manipulation-tasks skill.
+- Build the `env-builder` skill to synthesize custom Isaac Lab scenes and MDPs from `asset-library`, `robot-library`, `task-library`, and `workspace-exploration`'s cached probes.
+- Reconcile `reward-designer` with `discovered_config.json` (using `workspace-exploration`'s 3D reachability bounds, `success_threshold`, and `dr_outer_fence` bounds, plus `common/gemini.py`'s role-based models).
+- Update the `manipulation-tasks` and `reward-designer` `SKILL.md` files to reflect the latest pipeline contracts (`asset-library`, `robot-library`, `task-library`, and `workspace-exploration` `SKILL.md` files are current).
+- In `workspace-exploration`, `controller_gains_probe` has no cuRobo cross-validation (it is pure joint-space step-response tuning under gravity rather than kinematics/collision).
