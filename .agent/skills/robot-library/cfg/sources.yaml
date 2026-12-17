@@ -1,0 +1,13 @@
+# Robot asset sources the downloader fetches and the robot catalogue is built from.
+# Adding another GitHub robot repository is a new entry under `sources:`.
+sources:
+  - repo_id: newton-physics/newton-assets
+    provider: github
+    # Pinned commit SHA so resumed downloads, robot specs, and cached probe
+    # results all refer to the exact same files. Quoted so YAML never parses a
+    # hex hash as a number.
+    revision: "50157c6f6a19a179d7205586a6609da84f01665c"
+    local_dir: assets/newton      # relative to the repo root
+    ignore_patterns:
+      - ".github/*"
+      - ".gitignore"
