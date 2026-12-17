@@ -17,12 +17,24 @@ way an unsupported task produces a legible "parsed X, we support Y" message
 rather than the parser refusing to understand the sentence at all.
 """
 import os
+import sys
 import time
+from pathlib import Path
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from common.gemini import DEFAULT_MODEL, make_client
+
+_ROBOT_LIB_SCRIPTS = Path(__file__).resolve().parent.parent / "robot-library" / "scripts"
+if str(_ROBOT_LIB_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_ROBOT_LIB_SCRIPTS))
+from robot_catalog import (  # noqa: E402
+    DEFAULT_ROBOT_ID,
+    explain_unavailable_robot,
+    load_registry_dict,
+    resolve_robot_id,
+)
 
 # Support surfaces the pipeline understands. Constrained to an enum rather
 # than a free string so the model normalizes synonyms at the source: run_skill
@@ -32,24 +44,38 @@ from common.gemini import DEFAULT_MODEL, make_client
 SurfaceKind = Literal["table", "floor", "shelf", "other"]
 
 
-# Robot registry. URDF path is unused for v1 (we use Isaac Lab's built-in
-# FRANKA_PANDA_CFG asset config), but kept for forward compatibility.
-ROBOT_REGISTRY = {
-    "franka": {
-        "urdf_path": None,  # use FRANKA_PANDA_CFG asset config in v1
-        "ee_body_name": "panda_hand",
-        # "module:attribute" of the Isaac Lab ArticulationCfg that spawns it
-        # (asset-library's scene preview). A robot-library skill is planned
-        # to take over robot facts like these.
-        "isaaclab_cfg": "isaaclab_assets:FRANKA_PANDA_CFG",
-    },
-    # add so100 here once you have the URDF set up
-}
+# Live robot registry loaded from `robot-library/outputs/robots.jsonl` (falling
+# back to Isaac Lab's built-in `franka` spec before `build_robots.py` runs).
+ROBOT_REGISTRY = load_registry_dict()
 
-# What workspace-exploration's probes can currently measure; its run_skill.py
-# gates on this. The parser does not enforce it -- it's exported so callers
-# can gate on it and say why.
-SUPPORTED_TASK_TYPES = {"reach"}
+
+def refresh_robot_registry() -> dict[str, dict]:
+    """Reload `ROBOT_REGISTRY` in place from `robot-library`."""
+    ROBOT_REGISTRY.clear()
+    ROBOT_REGISTRY.update(load_registry_dict())
+    return ROBOT_REGISTRY
+
+# Manipulation task families that robot-level workspace-exploration can
+# characterize (robot reachability voxel map, safe joint limits, PD gains,
+# success threshold, and DR outer-fence bounds). Non-manipulation tasks
+# (e.g. locomotion or 'unknown') are still rejected by run_skill's gate.
+SUPPORTED_TASK_TYPES = {
+    "reach",
+    "lift",
+    "pick",
+    "place",
+    "pick_place",
+    "push",
+    "pull",
+    "slide",
+    "stack",
+    "open",
+    "close",
+    "insert",
+    "pour",
+    "grasp",
+    "manipulation",
+}
 
 # fluxa's helper model, shared with asset search (common/gemini.py).
 DEFAULT_LLM_MODEL = DEFAULT_MODEL
@@ -137,30 +163,28 @@ class _LLMTaskParse(BaseModel):
 
 
 def _resolve_robot(robot_name: Optional[str], description: str) -> str:
-    """Map an LLM-proposed (or keyword-matched) robot name onto the registry.
+    """Map an LLM-proposed (or keyword-matched) robot name onto `ROBOT_REGISTRY`.
 
-    Falls back to the sole registered robot when the description doesn't name
-    one -- with only one robot registered, refusing to proceed would just be
-    pedantry, and 'reach targets on a table' failing for not saying 'franka'
-    is exactly the papercut this parser is meant to remove.
+    Uses `robot-library`'s automatic token resolver so any catalogued robot
+    (native, converted URDF, or composed arm+gripper) can be requested without
+    hardcoded name lists. Defaults to `DEFAULT_ROBOT_ID` ('franka') when the
+    prompt does not specify a robot.
     """
-    if robot_name and robot_name.lower() in ROBOT_REGISTRY:
-        return robot_name.lower()
+    if robot_name:
+        matched = resolve_robot_id(robot_name, ROBOT_REGISTRY)
+        if matched is not None:
+            return matched
+        why = explain_unavailable_robot(robot_name)
+        detail = f" ({why})" if why else ""
+        raise ValueError(
+            f"Could not match requested robot {robot_name!r} in {description!r}{detail}. "
+            f"Supported two-finger robots: {list(ROBOT_REGISTRY)}"
+        )
 
-    if len(ROBOT_REGISTRY) == 1:
-        only = next(iter(ROBOT_REGISTRY))
-        if robot_name:
-            print(f"[task_parser] robot {robot_name!r} is not in the registry; "
-                  f"falling back to the only registered robot: {only!r}")
-        else:
-            print(f"[task_parser] no robot named in the description; "
-                  f"defaulting to the only registered robot: {only!r}")
-        return only
-
-    raise ValueError(
-        f"Could not identify a registered robot in: {description!r}. "
-        f"Got {robot_name!r}. Supported robots: {list(ROBOT_REGISTRY)}"
-    )
+    # No robot explicitly extracted: default to `franka` (or first registered).
+    default_id = DEFAULT_ROBOT_ID if DEFAULT_ROBOT_ID in ROBOT_REGISTRY else next(iter(ROBOT_REGISTRY))
+    print(f"[task_parser] no robot named in the description; defaulting to {default_id!r}")
+    return default_id
 
 
 def _build_spec(task_type: str, robot_name: str, objects: list,
@@ -198,11 +222,17 @@ def _parse_deterministic(description: str) -> TaskSpec:
     else:
         task_type = "unknown"
 
-    if "franka" in desc:
-        robot_name = _resolve_robot("franka", description)
-    elif "so100" in desc or "so-100" in desc:
-        robot_name = _resolve_robot("so100", description)
-    else:
+    robot_name = None
+    matched_from_desc = resolve_robot_id(desc, ROBOT_REGISTRY)
+    # Only accept description-wide token match when a non-generic robot token appears
+    # explicitly as a whole word in the sentence.
+    desc_words = set(t for t in desc.replace("-", " ").replace("_", " ").split())
+    if matched_from_desc:
+        spec_tokens = set(ROBOT_REGISTRY[matched_from_desc].get("tokens") or ())
+        GENERIC_WORDS = {"arm", "robot", "robots", "hand", "gripper", "universal", "dual", "wrist", "camera"}
+        if (desc_words & (spec_tokens - GENERIC_WORDS)):
+            robot_name = matched_from_desc
+    if robot_name is None:
         robot_name = _resolve_robot(None, description)
 
     constraints = {}

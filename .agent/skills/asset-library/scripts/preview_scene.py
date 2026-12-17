@@ -152,8 +152,16 @@ def _render(plan):
 
     robot = None
     if plan.get("robot"):
-        module, attribute = plan["robot"]["isaaclab_cfg"].split(":")
-        robot_cfg = getattr(importlib.import_module(module), attribute).replace(prim_path="/World/Robot")
+        rplan = plan["robot"]
+        if rplan.get("isaaclab_cfg"):
+            module, attribute = rplan["isaaclab_cfg"].split(":")
+            robot_cfg = getattr(importlib.import_module(module), attribute).replace(prim_path="/World/Robot")
+        else:
+            robot_lib = str(Path(__file__).resolve().parents[2] / "robot-library" / "scripts")
+            if robot_lib not in sys.path:
+                sys.path.insert(0, robot_lib)
+            from robot_catalog import make_articulation_cfg
+            robot_cfg = make_articulation_cfg(rplan["name"], prim_path="/World/Robot")
         robot = Articulation(robot_cfg)
 
     camera = scene_render.make_camera(plan["width"], plan["height"])
@@ -318,8 +326,10 @@ def main(argv=None):
     # 1-2. parse, then search each object the request names.
     task = parse_task_description(args.request, use_llm=use_llm).model_dump()
     queries = task["objects"] or [args.request]
-    robot_cfg = ROBOT_REGISTRY.get(task["robot_name"], {}).get("isaaclab_cfg")
-    robot = {"name": task["robot_name"], "isaaclab_cfg": robot_cfg} if robot_cfg else None
+    robot_entry = ROBOT_REGISTRY.get(task["robot_name"], {})
+    robot_cfg = robot_entry.get("isaaclab_cfg")
+    has_robot = bool(robot_cfg or robot_entry.get("usd_path"))
+    robot = {"name": task["robot_name"], "isaaclab_cfg": robot_cfg} if has_robot else None
     print(f"parsed ({task['parsed_by']}): task={task['task_type']} robot={task['robot_name']} "
           f"objects={task['objects']}" + ("" if robot else "  (no Isaac Lab cfg for this robot: not shown)"))
     requirements = Requirements(kinds=tuple(args.kind), max_mass_kg=args.max_mass, max_side_m=args.max_side,
