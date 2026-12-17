@@ -315,3 +315,102 @@ def read_facts(stage):
         "labels": {kind: sorted(values) for kind, values in sorted(labels.items())},
         "warnings": warnings,
     }
+
+
+def _prim_extent(prim):
+    """Unscaled local (min, max) Vec3d of a Boundable prim from its geometry
+    plugin first, falling back to its authored `extent` attribute. Several
+    Isaac Nucleus props (DexCube) bake their xform scale into `extent`, which
+    makes UsdGeom.BBoxCache apply that scale twice."""
+    boundable = UsdGeom.Boundable(prim)
+    ext = UsdGeom.Boundable.ComputeExtentFromPlugins(boundable, Usd.TimeCode.Default())
+    if not ext or len(ext) != 2:
+        ext = boundable.GetExtentAttr().Get(Usd.TimeCode.Default())
+    if not ext or len(ext) != 2:
+        return None
+    return Gf.Range3d(Gf.Vec3d(*ext[0]), Gf.Vec3d(*ext[1]))
+
+
+def _has_enabled_collider(prim, stop_prim):
+    cur = prim
+    while cur and cur.IsValid():
+        if cur.HasAPI(UsdPhysics.CollisionAPI):
+            enabled = UsdPhysics.CollisionAPI(cur).GetCollisionEnabledAttr().Get()
+            if enabled is not False:
+                return True
+        if cur == stop_prim:
+            break
+        cur = cur.GetParent()
+    return False
+
+
+def reference_bounds(usd_path, variants=None):
+    """Axis-aligned local bounding box of `usd_path` when referenced onto an
+    Isaac Lab stage (Z-up, 1 m per unit), without the root prim's own
+    transform: Isaac Lab overrides translation and orientation from
+    `init_state`, and keeps `root_scale` unless `UsdFileCfg.scale` replaces it.
+
+    Prefers collision geometry (`CollisionAPI`, including proxy/guide prims, so
+    fixtures like SeattleLabTable report their tabletop collider rather than an
+    overhead visual camera arch), falling back to default/render visuals.
+    """
+    src_stage = Usd.Stage.Open(str(usd_path))
+    if src_stage is None or not src_stage.GetDefaultPrim():
+        return None
+    engines = (simready_metadata(src_stage).get("Variants") or {}).get("Physics") or {}
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    prim = stage.DefinePrim("/Asset")
+    prim.GetReferences().AddReference(str(usd_path))
+
+    for engine, spec in engines.items():
+        rel_path = str(spec.get("prim", "/")).lstrip("/")
+        target = stage.GetPrimAtPath(f"/Asset/{rel_path}" if rel_path and rel_path != src_stage.GetDefaultPrim().GetName() else "/Asset")
+        name = spec.get("variantSetName", engine)
+        if not target or not target.GetVariantSets().HasVariantSet(name):
+            continue
+        vset = target.GetVariantSets().GetVariantSet(name)
+        options = vset.GetVariantNames()
+        enabled = spec.get("activateOption", "Enabled")
+        choice = enabled if engine == ENGINE else next((o for o in options if o != enabled), None)
+        if choice in options:
+            vset.SetVariantSelection(choice)
+    for name, choice in (variants or {}).items():
+        if prim.GetVariantSets().HasVariantSet(name):
+            prim.GetVariantSets().GetVariantSet(name).SetVariantSelection(choice)
+
+    xcache = UsdGeom.XformCache(Usd.TimeCode.Default())
+    root_world = xcache.GetLocalToWorldTransform(prim)
+    root_scale = [_num(root_world.GetRow3(i).GetLength()) or 1.0 for i in range(3)]
+    root_inv = root_world.GetInverse()
+
+    coll_box, vis_box = Gf.Range3d(), Gf.Range3d()
+    for p in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
+        if not p.IsA(UsdGeom.Gprim):
+            continue
+        img = UsdGeom.Imageable(p)
+        ext = _prim_extent(p)
+        if ext is None or ext.IsEmpty():
+            continue
+        rel = xcache.GetLocalToWorldTransform(p) * root_inv
+        aligned = Gf.BBox3d(ext, rel).ComputeAlignedRange()
+        if _has_enabled_collider(p, prim):
+            coll_box.UnionWith(aligned)
+        if img.ComputeVisibility(Usd.TimeCode.Default()) != UsdGeom.Tokens.invisible:
+            if img.ComputePurpose() in (UsdGeom.Tokens.default_, UsdGeom.Tokens.render):
+                vis_box.UnionWith(aligned)
+
+    chosen, source = (coll_box, "collision") if not coll_box.IsEmpty() else (vis_box, "visual")
+    if chosen.IsEmpty():
+        return None
+    lo = [_num(v) for v in chosen.GetMin()]
+    hi = [_num(v) for v in chosen.GetMax()]
+    return {
+        "bbox_min_m": lo,
+        "bbox_max_m": hi,
+        "size_m": [_num(b - a) for a, b in zip(lo, hi)],
+        "root_scale": root_scale,
+        "source": source,
+    }
